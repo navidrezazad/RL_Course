@@ -60,7 +60,15 @@ $$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha \, \delta_t \, \mathbf{x}(S_t)$$
 
 where $\delta_t = R_{t+1} + \gamma \mathbf{w}_t^\top \mathbf{x}(S_{t+1}) - \mathbf{w}_t^\top \mathbf{x}(S_t)$
 
-**Convergence:** Under the on-policy assumptions stated at the end of Part II, linear TD(0) converges to the projected Bellman fixed point. This is not generally the minimizer of $\overline{VE}$ or of the unprojected Bellman residual; its standard $D_\pi$-norm approximation factor is $1/\sqrt{1-\gamma^2}$.
+**Projected fixed point and convergence.** Let $X$ be the feature matrix, $D_\pi$ the diagonal stationary-state distribution, and $\Pi_{D_\pi}$ the weighted least-squares projection onto the column space of $X$. Under standard on-policy assumptions—an ergodic Markov chain, full-rank features, bounded rewards, and Robbins–Monro step sizes—linear TD(0) converges to the projected Bellman fixed point
+
+$$Xw_{TD}=\Pi_{D_\pi}T^\pi(Xw_{TD}).$$
+
+This is generally **not** the minimizer of the unprojected squared Bellman residual. A standard approximation bound is
+
+$$\|Xw_{TD}-v_\pi\|_{D_\pi}\leq\frac{1}{\sqrt{1-\gamma^2}}\|\Pi_{D_\pi}v_\pi-v_\pi\|_{D_\pi}.$$
+
+The projection explains both the power and the limitation of linear TD: it finds a Bellman-consistent value representable by the chosen features, not necessarily the ordinary least-squares projection of the true value. Unlike the tabular proof in Part II, this argument must account for projection because a Bellman backup need not remain in the span of the features.
 
 ### Feature Engineering
 
@@ -274,7 +282,7 @@ Control variants specify how $A'$ is selected and project the shifted distributi
 3. Derive the Double-DQN target and identify which network selects and which evaluates.
 4. **Implementation:** train DQN with and without replay and target networks; report terminal handling, seeds, and the resulting failure modes.
 
-**Primary readings:** Sutton and Barto, Chapters 9–11; Mnih et al. (2015), “Human-level control through deep reinforcement learning”; van Hasselt et al. (2016), “Deep Reinforcement Learning with Double Q-learning”; Hessel et al. (2018), “Rainbow.”
+**Primary readings:** Sutton and Barto, Chapters 9–11; Tsitsiklis and Van Roy (1997), “An Analysis of Temporal-Difference Learning with Function Approximation”; Mnih et al. (2015), “Human-level control through deep reinforcement learning”; van Hasselt et al. (2016), “Deep Reinforcement Learning with Double Q-learning”; Hessel et al. (2018), “Rainbow.”
 
 ---
 

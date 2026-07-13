@@ -9,7 +9,8 @@ By the end of this chapter, you should be able to:
 - explain Bellman operators and prove their discounted contraction property;
 - implement policy iteration, value iteration, Monte Carlo prediction, SARSA, and Q-learning;
 - compare expected, sampled, bootstrapped, and full-return backups; and
-- state the assumptions behind the principal convergence claims.
+- state the assumptions behind the principal convergence claims; and
+- outline how contraction mappings and stochastic approximation establish convergence.
 
 **Prerequisites:** Part I and the contraction-mapping review in Part VII.
 
@@ -219,6 +220,20 @@ Alternates between evaluation and improvement until convergence:
 
 **Convergence guarantee:** In a finite discounted MDP, policy improvement produces a policy that is no worse everywhere. With a consistent rule for resolving ties, exact policy iteration cannot cycle among equivalent policies and terminates at an optimal policy. Without consistent tie-breaking, “strictly better every time” is too strong because distinct policies can have the same value.
 
+**Why exact policy iteration terminates.** Assume exact policy evaluation and use a deterministic tie-breaking rule that keeps the current action whenever it is already greedy. The policy-improvement theorem gives
+
+$$v_{\pi'}(s)\geq v_\pi(s)\qquad\text{for every }s.$$
+
+If the policy changes, the keep-on-ties rule implies that at some state $s$ the selected action is strictly better:
+
+$$q_\pi(s,\pi'(s))>v_\pi(s).$$
+
+Consequently $v_{\pi'}\geq v_\pi$ componentwise and the inequality is strict for at least one state. A finite MDP has only finitely many deterministic policies, so policy iteration cannot make strict improvements forever and must reach a stable policy $\bar\pi$. Stability means that $\bar\pi$ is greedy with respect to its own value function:
+
+$$T^*v_{\bar\pi}=T^{\bar\pi}v_{\bar\pi}=v_{\bar\pi}.$$
+
+Thus $v_{\bar\pi}$ is a fixed point of $T^*$. The fixed point is unique because $T^*$ is a contraction, so $v_{\bar\pi}=v_*$ and $\bar\pi$ is optimal. This proof also explains why tie handling is part of the theorem rather than an implementation detail.
+
 In practice, convergence is fast — often in very few iterations even for large state spaces. The expensive part is step 2a.
 
 ### Value Iteration
@@ -291,13 +306,28 @@ For each state $s$ visited in the episode, compute the return $G_t$ from that vi
 
 **Every-visit MC:** Average returns from *every* time $s$ appears.
 
-Both converge to $v_\pi(s)$ by the law of large numbers.
+**Convergence theorem (prediction).** Fix a Markov policy $\pi$ in a finite episodic MDP and restart episodes independently from the same initial distribution. Suppose $s$ has positive probability of being visited and that both the number of visits to $s$ and the sum of the absolute visit returns have finite expectation per episode. Then both first-visit and every-visit sample averages converge almost surely to $v_\pi(s)$.
+
+**Proof sketch.** For first-visit MC, let $\tau_i$ be the first visit to $s$ in episode $i$. Conditional on $\tau_i<\infty$, the strong Markov property says that the return following $\tau_i$ has mean $v_\pi(s)$. Independent episode restarts make these first-visit returns independent and identically distributed, and positive visitation probability supplies infinitely many of them. Relabeling the episodes that visit $s$ as $i=1,2,\ldots$, the strong law of large numbers therefore gives
+
+$$\frac{1}{n}\sum_{i=1}^n G_{\tau_i}\xrightarrow{\mathrm{a.s.}}v_\pi(s).$$
+
+Every-visit returns within one episode are dependent, so treating them as i.i.d. would be incorrect. Instead, let $N_i(s)$ be the number of visits to $s$ in episode $i$ and let $H_i(s)$ be the sum of the returns following those visits. The episode-level pairs $(H_i,N_i)$ are i.i.d. Under the stated integrability assumptions, the ratio form of the strong law gives
+
+$$
+\frac{\sum_{i=1}^n H_i(s)}{\sum_{i=1}^n N_i(s)}
+\xrightarrow{\mathrm{a.s.}}
+\frac{\mathbb{E}[H_i(s)]}{\mathbb{E}[N_i(s)]}
+=v_\pi(s),
+$$
+
+where the last equality follows because the expected return after each visit to $s$ is $v_\pi(s)$. Discounted bounded-reward problems automatically provide bounded returns; undiscounted episodic problems need the integrability assumptions explicitly.
 
 Update rule (incremental):
 
 $$V(s) \leftarrow V(s) + \alpha \left[ G_t - V(s) \right]$$
 
-where $\alpha$ is a learning rate (or $\alpha = 1/N(s)$ for exact averaging).
+With $\alpha=1/N(s)$, this is exactly the sample average used in the theorem. More general diminishing step sizes require the per-state Robbins–Monro conditions $\sum_n\alpha_n(s)=\infty$ and $\sum_n\alpha_n(s)^2<\infty$. A constant step size is useful for tracking a changing value but generally leaves nonzero asymptotic sampling noise.
 
 ### MC Control (Finding π*)
 
@@ -377,6 +407,38 @@ $$\delta_t = R_{t+1} + \gamma V(S_{t+1}) - V(S_t)$$
 - $V(S_t)$: current estimate
 - $\delta_t$: surprise — how much better/worse things turned out than expected
 
+### Why Tabular TD(0) Converges
+
+**Theorem.** Consider the finite discounted Markov reward process induced by a fixed policy $\pi$. Assume bounded rewards, $0\leq\gamma<1$, every state is updated infinitely often, and the step sizes $0<\alpha_n(s)\leq1$ used on the successive updates to each state satisfy
+
+$$\sum_n\alpha_n(s)=\infty,
+\qquad
+\sum_n\alpha_n(s)^2<\infty.
+$$
+
+Under the usual sampling condition that transitions follow the stationary MDP dynamics (with an ergodic trajectory or independent episodic restarts), tabular TD(0) converges almost surely to $v_\pi$.
+
+**Proof roadmap.** Let $\mathcal{F}_t$ contain the history through $S_t$, and define the one-step sampling noise
+
+$$M_{t+1}=R_{t+1}+\gamma V_t(S_{t+1})-(T^\pi V_t)(S_t).$$
+
+The MDP sampling rule gives
+
+$$\mathbb{E}[M_{t+1}\mid\mathcal{F}_t]=0,$$
+
+so $M_{t+1}$ is a martingale-difference term. The componentwise TD update can therefore be written as
+
+$$
+V_{t+1}(s)=V_t(s)+\alpha_t(s)\mathbf{1}\{S_t=s\}
+\left[(T^\pi V_t)(s)-V_t(s)+M_{t+1}\right].
+$$
+
+After conditioning on the current state, its mean drift is $T^\pi V_t-V_t$. This drift points toward the unique fixed point $v_\pi$ because $T^\pi$ is a $\gamma$-contraction. Bounded rewards and $\gamma<1$ keep the iterates and the conditional noise variance bounded. Infinite visitation makes the update asynchronous rather than incomplete, while the two step-size sums ensure that the contraction is followed indefinitely but the accumulated noise is finite. The asynchronous stochastic-approximation convergence theorem then yields
+
+$$V_t\xrightarrow{\mathrm{a.s.}}v_\pi.$$
+
+The Robbins–Monro step-size conditions are reviewed in Part VII; a full proof of the asynchronous stochastic-approximation theorem is beyond this chapter. The conditions are essential: a constant step size normally fluctuates around $v_\pi$, and a state updated only finitely many times can retain an arbitrary error.
+
 ### TD vs. MC vs. DP: The Unifying View
 
 All three update toward a target. The difference is what that target is:
@@ -405,6 +467,8 @@ $$Q(S_t, A_t) \leftarrow Q(S_t, A_t) + \alpha \left[ R_{t+1} + \gamma Q(S_{t+1},
 
 The agent selects $A_{t+1}$ from its current ε-greedy policy, then uses that actual next action in the update. This means SARSA's updates reflect the exploration the agent is doing.
 
+For a fixed policy, tabular SARSA is TD(0) on state-action pairs, so the preceding convergence proof applies to $q_\pi$. For control, convergence to $q_*$ additionally requires a **greedy-in-the-limit with infinite exploration (GLIE)** policy sequence, along with infinite state-action visitation and per-pair Robbins–Monro step sizes. The changing policy makes the control proof more involved than the fixed-policy TD argument.
+
 ### Q-Learning (Off-Policy TD Control)
 
 The most important algorithm in tabular RL:
@@ -413,9 +477,37 @@ $$Q(S_t, A_t) \leftarrow Q(S_t, A_t) + \alpha \left[ R_{t+1} + \gamma \max_{a'} 
 
 Key difference from SARSA: the update uses $\max_{a'}$ regardless of what action was actually taken next. It therefore targets a greedy policy while another behavior policy may collect data. This does **not** mean exploration is irrelevant: the behavior policy must provide sufficient state-action coverage.
 
-**Tabular convergence:** In a finite stationary MDP with bounded rewards, Q-learning converges to $q_*$ with probability 1 when:
+**Tabular convergence theorem.** In a finite stationary MDP with bounded rewards and $0\leq\gamma<1$, Q-learning converges to $q_*$ with probability 1 when:
 1. every state-action pair is visited infinitely often; and
-2. the step sizes for each pair satisfy $\sum_t\alpha_t(s,a)=\infty$ and $\sum_t\alpha_t(s,a)^2<\infty$.
+2. the step sizes satisfy $0<\alpha_t(s,a)\leq1$, $\sum_t\alpha_t(s,a)=\infty$, and $\sum_t\alpha_t(s,a)^2<\infty$ for each pair, with the sums taken over its update times.
+
+The behavior policy may change over time and need not become greedy; for off-policy Q-learning, its theoretical job is to provide the required coverage.
+
+**Proof roadmap.** Define the optimality operator on action values by
+
+$$
+(T^*Q)(s,a)=\mathbb{E}\!\left[R_{t+1}+\gamma\max_{a'}Q(S_{t+1},a')\mid S_t=s,A_t=a\right].
+$$
+
+The max inequality used for value iteration shows that this operator is also a sup-norm contraction:
+
+$$\|T^*Q_1-T^*Q_2\|_\infty\leq\gamma\|Q_1-Q_2\|_\infty.$$
+
+Now isolate the sample noise,
+
+$$
+M_{t+1}=R_{t+1}+\gamma\max_{a'}Q_t(S_{t+1},a')
+-(T^*Q_t)(S_t,A_t),
+$$
+
+where $\mathcal{F}_t$ now includes the history through $(S_t,A_t)$. This noise satisfies $\mathbb{E}[M_{t+1}\mid\mathcal{F}_t]=0$. The update of the sampled pair becomes
+
+$$
+Q_{t+1}(s,a)=Q_t(s,a)+\alpha_t(s,a)\mathbf{1}\{(S_t,A_t)=(s,a)\}
+\left[(T^*Q_t)(s,a)-Q_t(s,a)+M_{t+1}\right].
+$$
+
+This is asynchronous stochastic approximation to the unique fixed point of the contraction $T^*$, namely $q_*$. Bounded rewards give bounded conditional noise variance, infinite visitation updates every component indefinitely, and the Robbins–Monro conditions suppress the accumulated noise. The same convergence theorem used for tabular TD therefore gives $Q_t\to q_*$ almost surely. Notice what the proof does **not** say: finite replay, constant learning rates, nonstationary rewards, or insufficient exploration do not satisfy this theorem.
 
 At a terminal transition, the bootstrap term is zero. In code, write the target as
 
@@ -492,30 +584,18 @@ The trace marks states as "eligible" for credit. Recently visited states get mor
 
 ![Accumulating eligibility trace for a single state: each visit adds $1$ to the trace, which then decays geometrically by $\gamma\lambda$ every step; revisits before the trace has fully decayed stack on top of the residual, so frequently visited states accumulate more credit.](figures/02_eligibility_trace.png)
 
-### Convergence Properties (Rigorous)
-
-**TD(0) convergence with linear approximation:**
-
-Let $X$ be the feature matrix, $D_\pi$ the diagonal stationary-state distribution, and $\Pi_{D_\pi}$ the weighted least-squares projection onto the column space of $X$. Under standard on-policy assumptions—an ergodic Markov chain, full-rank features, bounded rewards, and Robbins–Monro step sizes—linear TD(0) converges to the projected Bellman fixed point
-
-$$Xw_{TD}=\Pi_{D_\pi}T^\pi(Xw_{TD}).$$
-
-This is generally **not** the minimizer of the unprojected squared Bellman residual. A standard approximation bound is
-
-$$\|Xw_{TD}-v_\pi\|_{D_\pi}\leq\frac{1}{\sqrt{1-\gamma^2}}\|\Pi_{D_\pi}v_\pi-v_\pi\|_{D_\pi}.$$
-
-The projection explains both the power and the limitation of linear TD: it finds a Bellman-consistent value representable by the chosen features, not necessarily the ordinary least-squares projection of the true value.
-
 ---
 
 ## Knowledge check and exercises
 
 1. Prove that $T^*$ is a $\gamma$-contraction in the sup norm.
-2. Explain why shuffling correlated rollout samples does not make them independent.
-3. Derive Expected SARSA and show that it reduces to Q-learning under a greedy target policy.
-4. **Implementation:** reproduce the 4×4 Gridworld values, then compare SARSA and Q-learning on Cliff Walking using independent runs and uncertainty bands.
+2. Show that a policy stable under exact greedy improvement satisfies the Bellman optimality equation, and explain where finiteness and tie-breaking enter the termination proof.
+3. For every-visit MC, derive $\mathbb{E}[H_i(s)]=v_\pi(s)\mathbb{E}[N_i(s)]$ and identify the assumptions needed for the ratio strong law.
+4. Verify that the noise terms in the TD(0) and Q-learning proof roadmaps have conditional mean zero.
+5. Derive Expected SARSA and show that it reduces to Q-learning under a greedy target policy.
+6. **Implementation:** reproduce the 4×4 Gridworld values, then compare SARSA and Q-learning on Cliff Walking using independent runs and uncertainty bands.
 
-**Primary readings:** Sutton and Barto, Chapters 4–7 and 12; Watkins and Dayan (1992), “Q-learning”; Tsitsiklis and Van Roy (1997), “An Analysis of Temporal-Difference Learning with Function Approximation.”
+**Primary readings:** Sutton and Barto, Chapters 4–7 and 12; Watkins and Dayan (1992), “Q-learning”; Jaakkola, Jordan, and Singh (1994), “On the Convergence of Stochastic Iterative Dynamic Programming Algorithms”; Tsitsiklis (1994), “Asynchronous Stochastic Approximation and Q-Learning.”
 
 ---
 
