@@ -1,165 +1,203 @@
-# Part II: Tabular Methods
-
----
+# Part II — Tabular Methods
 
 ## Learning objectives
 
 By the end of this chapter, you should be able to:
 
-- explain Bellman operators and prove their discounted contraction property;
-- implement policy iteration, value iteration, Monte Carlo prediction, SARSA, and Q-learning;
-- compare expected, sampled, bootstrapped, and full-return backups; and
-- state the assumptions behind the principal convergence claims; and
-- outline how contraction mappings and stochastic approximation establish convergence.
+- explain Bellman operators as mappings on value functions;
+- prove that discounted Bellman expectation and optimality operators are contractions in the sup norm;
+- implement policy iteration, value iteration, Monte Carlo prediction, TD prediction, SARSA, and Q-learning;
+- compare full expected, sampled, bootstrapped, and complete-return targets;
+- state the coverage, step-size, stationarity, and termination assumptions behind the main convergence results;
+- explain how $n$-step returns and eligibility traces interpolate between TD and Monte Carlo.
 
-**Prerequisites:** Part I and the contraction-mapping review in Part VII.
+### Standing assumptions
+
+Unless stated otherwise, the MDP is finite, rewards are bounded, and $0\leq\gamma<1$. A table stores one independent estimate for every state or state-action pair.
+
+---
 
 ## 4. Dynamic Programming
 
-### Plain English
+### Intuition first: repeatedly correct a global guess
 
-Dynamic Programming (DP) methods solve MDPs when you have a **complete model** of the environment — you know all transition probabilities and rewards. This is rarely true in practice, but DP gives us the theoretical foundation that all other methods approximate.
+Dynamic programming assumes that the full environment model is known. For every state and action, we can compute the expected immediate reward and next-state distribution.
 
-The core idea: use the Bellman equations as **update rules**. Instead of solving a system of equations directly (which is hard for large state spaces), iterate until convergence.
+The central idea is simple:
 
-### What a Bellman Operator Does
+1. begin with any guess of the value function;
+2. replace each value by a one-step Bellman backup;
+3. repeat until the values stop changing.
 
-A **Bellman operator** is a function that takes a current guess of the value function and returns a new guess after doing one Bellman backup everywhere.
+DP is rarely the final practical solution for large environments, but it exposes the fixed-point structure that sampled RL methods approximate.
 
-Think of a value function as a vector:
+### Bellman operators
 
-$$v =
-\begin{pmatrix}
-v(s_1) \\
-v(s_2) \\
-\vdots \\
-v(s_n)
-\end{pmatrix}
+For a fixed policy $\pi$, define the Bellman expectation operator $T^\pi$ by
+
+$$
+(T^\pi v)(s)
+=
+\sum_a\pi(a\mid s)
+\left[
+r(s,a)
++
+\gamma\sum_{s'}P(s'\mid s,a)v(s')
+\right].
 $$
 
-The Bellman operator takes this vector in and outputs another vector of the same shape:
+The operator takes one candidate value function $v$ and returns a new candidate after one exact one-step backup at every state.
 
-$$T: \mathbb{R}^{|\mathcal{S}|} \to \mathbb{R}^{|\mathcal{S}|}$$
+The true policy value is a fixed point:
 
-For a fixed policy $\pi$, the Bellman expectation operator is:
+$$
+v_\pi=T^\pi v_\pi.
+$$
 
-$$(T^\pi v)(s) = \sum_a \pi(a|s)\left[r(s,a) + \gamma \sum_{s'} P(s'|s,a)v(s')\right]$$
+For control, define the Bellman optimality operator
 
-Read this as: "If the future values were given by my current guess $v$, what should the value of state $s$ be after one more Bellman correction?"
-
-The operator does **not** change the MDP and does **not** change the policy. It only updates the value estimate. The true value function is the point where this correction stops changing anything:
-
-$$v_\pi = T^\pi v_\pi$$
-
-That is why $v_\pi$ is called a **fixed point** of the Bellman operator.
-
-For control, the Bellman optimality operator uses the same one-step lookahead but chooses the best action:
-
-$$(T^* v)(s) = \max_a \left[r(s,a) + \gamma \sum_{s'} P(s'|s,a)v(s')\right]$$
+$$
+(T^*v)(s)
+=
+\max_a
+\left[
+r(s,a)
++
+\gamma\sum_{s'}P(s'\mid s,a)v(s')
+\right].
+$$
 
 Its fixed point is the optimal value function:
 
-$$v_* = T^* v_*$$
+$$
+v_*=T^*v_*.
+$$
 
-So the high-level recipe is simple:
-1. Start with any guess $v_0$
-2. Apply the appropriate Bellman operator repeatedly
-3. Converge to the operator's fixed point
+### Why contraction matters
 
-### Banach Fixed-Point Theorem
+A mapping $T$ is a contraction with modulus $c<1$ under norm $\|\cdot\|$ if
 
-The convergence argument relies on the **Banach fixed-point theorem**.
+$$
+\|Tx-Ty\|\leq c\|x-y\|
+$$
 
-Let $X$ be a complete metric space with distance function $d$. A map $T: X \to X$ is a **contraction** if there exists a constant $c < 1$ such that:
+for all $x,y$.
 
-$$d(Tx, Ty) \leq c \, d(x,y) \quad \text{for all } x,y \in X$$
+The Banach fixed-point theorem says that a contraction on a complete metric space has:
 
-Then:
-1. $T$ has a unique fixed point $x^*$ satisfying $Tx^* = x^*$
-2. Starting from any $x_0 \in X$, the iteration $x_{k+1} = Tx_k$ converges to $x^*$
-3. The error shrinks geometrically:
+1. a unique fixed point $x^*$;
+2. convergence of $x_{k+1}=Tx_k$ from any starting point;
+3. geometric error decay:
 
-$$d(x_k, x^*) \leq c^k d(x_0, x^*)$$
+$$
+\|x_k-x^*\|\leq c^k\|x_0-x^*\|.
+$$
 
-**Proof.**
+The space $\mathbb{R}^{|\mathcal S|}$ with the sup norm is complete, so the theorem applies directly to finite value functions.
 
-Start with any $x_0$ and define $x_{k+1} = Tx_k$. Consecutive iterates get closer:
+### Contraction proof for $T^\pi$
 
-$$d(x_{k+1}, x_k) = d(Tx_k, Tx_{k-1}) \leq c \, d(x_k, x_{k-1})$$
-
-Applying this repeatedly:
-
-$$d(x_{k+1}, x_k) \leq c^k d(x_1, x_0)$$
-
-For $m > n$, use the triangle inequality:
+For any state $s$,
 
 $$
 \begin{aligned}
-d(x_m, x_n)
-&\leq d(x_m, x_{m-1}) + d(x_{m-1}, x_{m-2}) + \cdots + d(x_{n+1}, x_n) \\
-&\leq (c^{m-1} + c^{m-2} + \cdots + c^n)d(x_1, x_0) \\
-&\leq \frac{c^n}{1-c}d(x_1, x_0)
+|(T^\pi v)(s)-(T^\pi w)(s)|
+&=
+\gamma
+\left|
+\sum_a\pi(a\mid s)
+\sum_{s'}P(s'\mid s,a)
+[v(s')-w(s')]
+\right|\\
+&\leq
+\gamma
+\sum_a\pi(a\mid s)
+\sum_{s'}P(s'\mid s,a)
+\|v-w\|_\infty\\
+&=
+\gamma\|v-w\|_\infty.
 \end{aligned}
 $$
 
-As $n \to \infty$, this upper bound goes to zero because $c < 1$. Therefore $\{x_k\}$ is a Cauchy sequence. Since $X$ is complete, it converges to some point $x^* \in X$.
-
-Now show this limit is a fixed point. Since $T$ is a contraction, it is continuous:
-
-$$x^* = \lim_{k \to \infty} x_{k+1} = \lim_{k \to \infty} T x_k = T\left(\lim_{k \to \infty} x_k\right) = Tx^*$$
-
-So $x^*$ is a fixed point.
-
-Finally, show uniqueness. Suppose $y^*$ is another fixed point. Then:
-
-$$d(x^*, y^*) = d(Tx^*, Ty^*) \leq c \, d(x^*, y^*)$$
-
-Because $c < 1$, the only way this can hold is if $d(x^*, y^*) = 0$, so $x^* = y^*$.
-
-For Bellman operators, $X$ is the space of value functions, the distance is usually the sup-norm distance $\|v-w\|_\infty$, and the contraction factor is $\gamma$.
-
-### Policy Evaluation (Prediction)
-
-**Goal:** Given a policy π, compute its value function $v_\pi$.
-
-We turn the Bellman expectation equation into an iterative update:
-
-$$v_{k+1}(s) = \sum_a \pi(a|s) \left[ r(s,a) + \gamma \sum_{s'} P(s'|s,a) \, v_k(s') \right] \quad \forall s \in \mathcal{S}$$
-
-In operator notation:
-
-$$v_{k+1} = T^\pi v_k$$
-
-Starting from any $v_0$ (e.g., all zeros), this converges to $v_\pi$ as $k \to \infty$.
-
-**Why does it converge?** The Bellman operator $T^\pi$ is a **contraction mapping** with factor $\gamma < 1$. That means it pulls value functions closer together:
-
-$$\|T^\pi v_1 - T^\pi v_2\|_\infty \leq \gamma \|v_1 - v_2\|_\infty$$
-
-Here $\|\cdot\|_\infty$ means "largest absolute error over all states."
-
-Why the inequality is true: when comparing $T^\pi v_1$ and $T^\pi v_2$, the immediate reward terms cancel. The only remaining difference is in the future-value term:
+Taking the maximum over $s$ gives
 
 $$
-\begin{aligned}
-|(T^\pi v_1)(s) - (T^\pi v_2)(s)|
-&= \gamma \left|\sum_a \pi(a|s)\sum_{s'} P(s'|s,a)\left[v_1(s') - v_2(s')\right]\right| \\
-&\leq \gamma \sum_a \pi(a|s)\sum_{s'} P(s'|s,a)\|v_1 - v_2\|_\infty \\
-&= \gamma \|v_1 - v_2\|_\infty
-\end{aligned}
+\boxed{
+\|T^\pi v-T^\pi w\|_\infty
+\leq
+\gamma\|v-w\|_\infty.
+}
 $$
 
-Taking the maximum over states gives the contraction inequality. Because $\gamma < 1$, each Bellman sweep shrinks the worst-case error by at least a factor of $\gamma$:
+The same argument works for $T^*$ because
 
-$$\|v_k - v_\pi\|_\infty \leq \gamma^k \|v_0 - v_\pi\|_\infty$$
+$$
+|\max_a x_a-\max_a y_a|
+\leq
+\max_a|x_a-y_a|.
+$$
 
-By the Banach fixed-point theorem, repeated application of a contraction converges to the unique fixed point, which is $v_\pi$.
+Therefore
 
-For undiscounted episodic tasks with $\gamma = 1$, the simple contraction proof no longer applies. Convergence can still hold when episodes terminate properly, but the guarantee comes from eventual absorption into terminal states rather than discounting.
+$$
+\boxed{
+\|T^*v-T^*w\|_\infty
+\leq
+\gamma\|v-w\|_\infty.
+}
+$$
 
-### Example: Policy Evaluation on a 4×4 Gridworld
+> [!IMPORTANT]
+> The contraction proof supplies uniqueness and convergence for the exact discounted operators. It does not automatically prove convergence after nonlinear function approximation, replay, finite batches, or approximate optimization.
 
-```
+### Iterative policy evaluation
+
+Given a policy $\pi$, initialize $v_0$ arbitrarily and iterate
+
+$$
+v_{k+1}=T^\pi v_k.
+$$
+
+Componentwise,
+
+$$
+v_{k+1}(s)
+=
+\sum_a\pi(a\mid s)
+\left[
+r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_k(s')
+\right].
+$$
+
+The contraction theorem gives
+
+$$
+\|v_k-v_\pi\|_\infty
+\leq
+\gamma^k\|v_0-v_\pi\|_\infty.
+$$
+
+A practical stopping criterion uses the largest update magnitude:
+
+$$
+\Delta_k=\|v_{k+1}-v_k\|_\infty.
+$$
+
+Because
+
+$$
+\|v_{k+1}-v_\pi\|_\infty
+\leq
+\frac{\gamma}{1-\gamma}\Delta_k,
+$$
+
+small successive changes imply a bounded residual error.
+
+### Worked example: random policy on a $4\times4$ grid
+
+Consider the standard episodic gridworld:
+
+```text
 +----+----+----+----+
 | T  |  1 |  2 |  3 |
 +----+----+----+----+
@@ -171,353 +209,514 @@ For undiscounted episodic tasks with $\gamma = 1$, the simple contraction proof 
 +----+----+----+----+
 ```
 
-- T = terminal states (top-left, bottom-right), value = 0
-- Actions: up, down, left, right (equiprobable random policy: π = 0.25 each)
-- Reward: -1 for every step
-- γ = 1 (undiscounted, episodic)
+- terminal values are zero;
+- each action is chosen with probability $1/4$;
+- each nonterminal transition gives reward $-1$;
+- attempting to leave the grid leaves the state unchanged;
+- $\gamma=1$, but episodes terminate under the random policy.
 
-For the standard undiscounted example, the converged values are
+The converged values are
 
 $$
 \begin{pmatrix}
-0 & -14 & -20 & -22\\
--14 & -18 & -20 & -20\\
--20 & -20 & -18 & -14\\
--22 & -20 & -14 & 0
+0&-14&-20&-22\\
+-14&-18&-20&-20\\
+-20&-20&-18&-14\\
+-22&-20&-14&0
 \end{pmatrix}.
 $$
 
-A state next to a terminal is worth about $-14$, not $-1$: under the random policy, the agent often wanders away before eventually terminating.
+A state next to a terminal is not worth $-1$ because the random policy often moves away before eventually terminating. Value summarizes the entire future policy, not only the best immediate transition.
 
-### Policy Improvement
+### Policy improvement theorem
 
-Given $v_\pi$, we can construct a **better** policy by acting greedily:
+Suppose a new policy $\pi'$ satisfies
 
-$$\pi'(s) = \arg\max_a \left[ r(s,a) + \gamma \sum_{s'} P(s'|s,a) \, v_\pi(s') \right]$$
+$$
+q_\pi(s,\pi'(s))\geq v_\pi(s)
+$$
 
-**Policy Improvement Theorem:** For all $s \in \mathcal{S}$:
+for every state. Then
 
-$$q_\pi(s, \pi'(s)) \geq v_\pi(s) \implies v_{\pi'}(s) \geq v_\pi(s)$$
+$$
+v_{\pi'}(s)\geq v_\pi(s)
+$$
 
-Proof sketch: If acting greedily for one step gives at least as much value, then acting greedily forever (which is what π' does) gives at least as much value everywhere. Formally, chain the one-step improvement:
+for every state.
 
-$$v_\pi(s) \leq q_\pi(s, \pi'(s)) = \mathbb{E}[R_{t+1} + \gamma v_\pi(S_{t+1}) | S_t=s, A_t=\pi'(s)]$$
-$$\leq \mathbb{E}[R_{t+1} + \gamma q_\pi(S_{t+1}, \pi'(S_{t+1})) | S_t=s, A_t=\pi'(s)]$$
-$$\leq \cdots \leq v_{\pi'}(s)$$
+A greedy policy satisfies the premise:
 
-### Policy Iteration
+$$
+\pi'(s)
+\in
+\arg\max_a q_\pi(s,a).
+$$
 
-Alternates between evaluation and improvement until convergence:
+The proof repeatedly substitutes the one-step improvement:
 
+$$
+\begin{aligned}
+v_\pi(s)
+&\leq q_\pi(s,\pi'(s))\\
+&=\mathbb{E}_{\pi'}[R_{t+1}+\gamma v_\pi(S_{t+1})\mid S_t=s]\\
+&\leq\mathbb{E}_{\pi'}[R_{t+1}+\gamma q_\pi(S_{t+1},\pi'(S_{t+1}))\mid S_t=s]\\
+&\leq\cdots\leq v_{\pi'}(s).
+\end{aligned}
+$$
+
+### Policy iteration
+
+Policy iteration alternates exact or approximate evaluation with greedy improvement.
+
+```text
+initialize policy pi
+repeat:
+    evaluate pi to obtain v_pi
+    for each state s:
+        choose pi_new(s) in argmax_a [r(s,a) + gamma sum_s' P(s'|s,a) v_pi(s')]
+    if pi_new == pi:
+        stop
+    pi = pi_new
 ```
-1. Initialize π arbitrarily
-2. Repeat:
-   a. Policy Evaluation: compute v_π (iterate until convergence)
-   b. Policy Improvement: π' = greedy(v_π)
-   c. If π' = π, stop (we found π*)
-   Set π ← π'
-```
 
-**Convergence guarantee:** In a finite discounted MDP, policy improvement produces a policy that is no worse everywhere. With a consistent rule for resolving ties, exact policy iteration cannot cycle among equivalent policies and terminates at an optimal policy. Without consistent tie-breaking, “strictly better every time” is too strong because distinct policies can have the same value.
+For a finite discounted MDP, exact evaluation and consistent tie handling imply termination at an optimal policy. A convenient rule is to keep the current action whenever it remains greedy. Then every policy change is strictly improving in at least one state, and only finitely many deterministic policies exist.
 
-**Why exact policy iteration terminates.** Assume exact policy evaluation and use a deterministic tie-breaking rule that keeps the current action whenever it is already greedy. The policy-improvement theorem gives
+### Value iteration
 
-$$v_{\pi'}(s)\geq v_\pi(s)\qquad\text{for every }s.$$
+Value iteration performs only one optimality backup before improving again:
 
-If the policy changes, the keep-on-ties rule implies that at some state $s$ the selected action is strictly better:
+$$
+v_{k+1}=T^*v_k.
+$$
 
-$$q_\pi(s,\pi'(s))>v_\pi(s).$$
+Componentwise,
 
-Consequently $v_{\pi'}\geq v_\pi$ componentwise and the inequality is strict for at least one state. A finite MDP has only finitely many deterministic policies, so policy iteration cannot make strict improvements forever and must reach a stable policy $\bar\pi$. Stability means that $\bar\pi$ is greedy with respect to its own value function:
+$$
+\boxed{
+v_{k+1}(s)
+=
+\max_a
+\left[
+r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_k(s')
+\right].
+}
+$$
 
-$$T^*v_{\bar\pi}=T^{\bar\pi}v_{\bar\pi}=v_{\bar\pi}.$$
+Since $T^*$ is a contraction,
 
-Thus $v_{\bar\pi}$ is a fixed point of $T^*$. The fixed point is unique because $T^*$ is a contraction, so $v_{\bar\pi}=v_*$ and $\bar\pi$ is optimal. This proof also explains why tie handling is part of the theorem rather than an implementation detail.
+$$
+\|v_k-v_*\|_\infty
+\leq
+\gamma^k\|v_0-v_*\|_\infty.
+$$
 
-In practice, convergence is fast — often in very few iterations even for large state spaces. The expensive part is step 2a.
+After convergence, extract a greedy policy:
 
-### Value Iteration
+$$
+\pi_*(s)
+\in
+\arg\max_a
+\left[
+r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_*(s')
+\right].
+$$
 
-Key insight: we don't need full policy evaluation between improvements. We can combine evaluation and improvement into a single update:
+### Generalized policy iteration
 
-$$v_{k+1}(s) = \max_a \left[ r(s,a) + \gamma \sum_{s'} P(s'|s,a) \, v_k(s') \right]$$
+Policy iteration and value iteration are endpoints of a continuum. In **generalized policy iteration**, evaluation and improvement proceed on different timescales and need not finish before the other resumes.
 
-This is applying the **Bellman optimality operator** $T^*$:
+This viewpoint anticipates actor-critic methods:
 
-$$(T^* v)(s) = \max_a \left[ r(s,a) + \gamma \sum_{s'} P(s'|s,a) \, v(s') \right]$$
+- the critic approximately evaluates the current policy;
+- the actor approximately improves it;
+- neither computation is exact before the next update.
 
-What $T^*$ does at each state:
-1. Try every possible action for one step
-2. Add immediate reward plus discounted next-state value
-3. Keep the largest backup value
+### DP comparison
 
-So $T^*$ is a "one-step greedy improvement" operator on value functions. It uses the current value guess $v_k$ for the future, but it chooses the best action for the present.
+| Method | Evaluation work per outer step | Improvement | Main tradeoff |
+|---|---|---|---|
+| Policy iteration | Near-complete | Explicit greedy step | Expensive evaluation, few policy changes |
+| Modified policy iteration | Several sweeps | Explicit greedy step | Intermediate compromise |
+| Value iteration | One sweep | Implicit in max | Cheap sweep, more iterations |
 
-$T^*$ is also a contraction with factor $\gamma$. The reason is almost the same as policy evaluation: transition probabilities still average future-value errors, and the max operation cannot amplify the largest difference:
+### Limitations of dynamic programming
 
-$$|\max_a x_a - \max_a y_a| \leq \max_a |x_a - y_a|$$
+DP requires:
 
-Therefore:
+- a known transition and reward model;
+- enough memory to store values for every state;
+- enough computation to sweep through the state space.
 
-$$\|T^* v_1 - T^* v_2\|_\infty \leq \gamma \|v_1 - v_2\|_\infty$$
-
-So repeated value-iteration updates converge geometrically to the unique fixed point:
-
-$$\|v_k - v_*\|_\infty \leq \gamma^k \|v_0 - v_*\|_\infty$$
-
-At convergence, the greedy policy with respect to $v_*$ is optimal:
-
-$$\pi_*(s) \in \arg\max_a \left[r(s,a) + \gamma \sum_{s'} P(s'|s,a)v_*(s')\right]$$
-
-**Value iteration = policy iteration with evaluation truncated to a single sweep.**
-
-### Comparison
-
-| Method | Evaluation | Improvement | Convergence |
-|--------|-----------|-------------|-------------|
-| Policy iteration | Full (many sweeps) | Greedy | Fewer outer iterations |
-| Value iteration | One sweep | Implicit (max) | More iterations, less work each |
-
-### Limitations of DP
-
-- Requires complete knowledge of $P$ and $R$ (model-based)
-- Sweeps over the entire state space; a dense implementation costs $O(|\mathcal{S}|^2|\mathcal{A}|)$ per sweep, while sparse transitions can be much cheaper
-- Curse of dimensionality: state space grows exponentially with state variables
-
-These limitations motivate model-free methods.
+These limits motivate learning from sampled experience.
 
 ---
 
 ## 5. Monte Carlo Methods
 
-### Plain English
+### Intuition first: estimate value by averaging complete outcomes
 
-Monte Carlo (MC) methods learn from **complete episodes** of experience. No model needed — just play out episodes and average the returns you observe. It's the simplest model-free approach: try things, see what total reward you get, update your estimates.
+Monte Carlo methods do not need a transition model and do not bootstrap. They run episodes, observe complete returns, and average those returns.
 
-Analogy: you're trying to estimate your average commute time. You don't model traffic patterns (that would be DP). Instead, you just time yourself every day and average the results.
+The statistical analogy is estimating a commute time by recording many complete trips rather than constructing a traffic model.
 
-### MC Prediction (Estimating $v_\pi$)
+### Monte Carlo prediction
 
-Generate episodes following π: $S_0, A_0, R_1, S_1, A_1, R_2, \ldots, S_T$
-
-For each state $s$ visited in the episode, compute the return $G_t$ from that visit onward.
-
-**First-visit MC:** Average returns only from the *first* time $s$ appears in each episode.
-
-**Every-visit MC:** Average returns from *every* time $s$ appears.
-
-**Convergence theorem (prediction).** Fix a Markov policy $\pi$ in a finite episodic MDP and restart episodes independently from the same initial distribution. Suppose $s$ has positive probability of being visited and that both the number of visits to $s$ and the sum of the absolute visit returns have finite expectation per episode. Then both first-visit and every-visit sample averages converge almost surely to $v_\pi(s)$.
-
-**Proof sketch.** For first-visit MC, let $\tau_i$ be the first visit to $s$ in episode $i$. Conditional on $\tau_i<\infty$, the strong Markov property says that the return following $\tau_i$ has mean $v_\pi(s)$. Independent episode restarts make these first-visit returns independent and identically distributed, and positive visitation probability supplies infinitely many of them. Relabeling the episodes that visit $s$ as $i=1,2,\ldots$, the strong law of large numbers therefore gives
-
-$$\frac{1}{n}\sum_{i=1}^n G_{\tau_i}\xrightarrow{\mathrm{a.s.}}v_\pi(s).$$
-
-Every-visit returns within one episode are dependent, so treating them as i.i.d. would be incorrect. Instead, let $N_i(s)$ be the number of visits to $s$ in episode $i$ and let $H_i(s)$ be the sum of the returns following those visits. The episode-level pairs $(H_i,N_i)$ are i.i.d. Under the stated integrability assumptions, the ratio form of the strong law gives
+Generate an episode under policy $\pi$:
 
 $$
-\frac{\sum_{i=1}^n H_i(s)}{\sum_{i=1}^n N_i(s)}
-\xrightarrow{\mathrm{a.s.}}
-\frac{\mathbb{E}[H_i(s)]}{\mathbb{E}[N_i(s)]}
-=v_\pi(s),
+S_0,A_0,R_1,S_1,\ldots,S_T.
 $$
 
-where the last equality follows because the expected return after each visit to $s$ is $v_\pi(s)$. Discounted bounded-reward problems automatically provide bounded returns; undiscounted episodic problems need the integrability assumptions explicitly.
+For each visit to state $s$, compute
 
-Update rule (incremental):
+$$
+G_t
+=
+\sum_{k=0}^{T-t-1}\gamma^kR_{t+k+1}.
+$$
 
-$$V(s) \leftarrow V(s) + \alpha \left[ G_t - V(s) \right]$$
+Then update
 
-With $\alpha=1/N(s)$, this is exactly the sample average used in the theorem. More general diminishing step sizes require the per-state Robbins–Monro conditions $\sum_n\alpha_n(s)=\infty$ and $\sum_n\alpha_n(s)^2<\infty$. A constant step size is useful for tracking a changing value but generally leaves nonzero asymptotic sampling noise.
+$$
+V(s)
+\leftarrow
+V(s)+\alpha[G_t-V(s)].
+$$
 
-### MC Control (Finding π*)
+With $\alpha=1/N(s)$, this is an incremental sample mean.
 
-We need to estimate $q_\pi(s,a)$ (not just $v_\pi(s)$) because without a model we can't do the one-step lookahead needed for improvement.
+### First-visit and every-visit estimators
 
-**Exploring Starts:** Guarantee every (s,a) pair is visited by randomly selecting the starting state-action pair. Then:
-1. Generate episode from that start
-2. Update $Q(s,a)$ with observed return
-3. Improve policy: $\pi(s) = \arg\max_a Q(s,a)$
+- **First-visit MC:** use only the first visit to $s$ in each episode.
+- **Every-visit MC:** use every visit to $s$.
 
-**ε-greedy policies (no exploring starts):**
+Returns from different visits in the same episode are dependent. The every-visit estimator should therefore be understood through episode-level laws of large numbers rather than by pretending that all visits are i.i.d.
 
-$$\pi(a|s) = \begin{cases} 1 - \varepsilon + \frac{\varepsilon}{|\mathcal{A}|} & \text{if } a = \arg\max_{a'} Q(s,a') \\ \frac{\varepsilon}{|\mathcal{A}|} & \text{otherwise} \end{cases}$$
+### Prediction convergence
 
-This ensures continued exploration while mostly exploiting.
+For a fixed policy in a finite episodic MDP, suppose:
 
-### Importance Sampling (Off-Policy MC)
+- episodes restart independently;
+- state $s$ has positive visitation probability;
+- relevant returns have finite expectation;
+- every retained sample receives sample-average or Robbins-Monro weighting.
 
-What if we want to learn about policy π (target) while following a different policy $b$ (behavior)?
+Then first-visit and every-visit MC estimates converge almost surely to $v_\pi(s)$.
 
-The return under $b$ needs to be **reweighted** to reflect what would have happened under π:
+For general step sizes, require per-state conditions
 
-$$G_t^{\pi/b} = \rho_{t:T-1} \cdot G_t$$
+$$
+\sum_{n=1}^{\infty}\alpha_n(s)=\infty,
+\qquad
+\sum_{n=1}^{\infty}\alpha_n(s)^2<\infty.
+$$
 
-where the importance sampling ratio is:
+A constant step size tracks nonstationarity but generally leaves persistent sampling noise.
 
-$$\rho_{t:T-1} = \prod_{k=t}^{T-1} \frac{\pi(A_k | S_k)}{b(A_k | S_k)}$$
+### Monte Carlo control
 
-**Ordinary importance sampling:**
+Without a model, policy improvement requires action values. Estimate
 
-$$v_\pi(s) \approx \frac{1}{N(s)} \sum_{t \in \mathcal{T}(s)} \rho_{t:T-1} G_t$$
+$$
+q_\pi(s,a)=\mathbb{E}_\pi[G_t\mid S_t=s,A_t=a].
+$$
 
-Unbiased but can have very high variance (products of ratios can explode).
+A control algorithm alternates:
 
-**Weighted importance sampling:**
+1. sample episodes;
+2. update $Q(s,a)$ toward observed returns;
+3. make the policy more greedy with respect to $Q$.
 
-$$v_\pi(s) \approx \frac{\sum_{t \in \mathcal{T}(s)} \rho_{t:T-1} G_t}{\sum_{t \in \mathcal{T}(s)} \rho_{t:T-1}}$$
+### Exploration and $\varepsilon$-greedy policies
 
-Biased (in finite samples) but much lower variance. Generally preferred.
+An $\varepsilon$-greedy policy assigns
 
-### Properties of MC Methods
+$$
+\pi(a\mid s)
+=
+\begin{cases}
+1-\varepsilon+\dfrac{\varepsilon}{|\mathcal A(s)|},&a\in\arg\max_{a'}Q(s,a'),\\[6pt]
+\dfrac{\varepsilon}{|\mathcal A(s)|},&\text{otherwise}.
+\end{cases}
+$$
 
-| Property | MC |
-|----------|-----|
-| Model required? | No |
-| Bootstraps? | No (uses actual returns) |
-| Bias | Sample-average on-policy returns are unbiased for a fixed policy; weighted IS and some incremental estimators are biased in finite samples |
-| Variance | High (full episode randomness) |
-| Works with non-Markov observations? | It can average returns for an observation/history, but state aliasing can make prediction and control history-dependent |
-| Must wait for episode end? | Standard episodic MC does; continuing tasks require truncation, regeneration, or a different formulation |
+This ensures nonzero probability for every action while favoring current estimates.
+
+For convergence to an optimal policy in tabular control, exploration usually must be **greedy in the limit with infinite exploration**:
+
+- every state-action pair is visited infinitely often;
+- $\varepsilon_t\to0$ so the policy becomes greedy asymptotically.
+
+### Off-policy Monte Carlo
+
+Suppose data are generated by behavior policy $b$, but we want to estimate target policy $\pi$. The trajectory likelihood ratio from time $t$ is
+
+$$
+\rho_{t:T-1}
+=
+\prod_{k=t}^{T-1}
+\frac{\pi(A_k\mid S_k)}{b(A_k\mid S_k)}.
+$$
+
+The support condition is essential:
+
+$$
+b(a\mid s)>0
+\quad\text{whenever}\quad
+\pi(a\mid s)>0.
+$$
+
+Ordinary importance sampling estimates
+
+$$
+\hat v_{\mathrm{OIS}}(s)
+=
+\frac{1}{N(s)}
+\sum_{i=1}^{N(s)}\rho_iG_i.
+$$
+
+It is unbiased under the support and integrability assumptions but can have enormous variance.
+
+Weighted importance sampling uses
+
+$$
+\hat v_{\mathrm{WIS}}(s)
+=
+\frac{\sum_i\rho_iG_i}{\sum_i\rho_i}.
+$$
+
+It is generally biased in finite samples but often much more stable.
+
+> [!WARNING]
+> Importance sampling corrects probabilities; it cannot reconstruct outcomes for actions that the behavior policy never took.
+
+### MC strengths and limitations
+
+| Property | Monte Carlo |
+|---|---|
+| Model required | No |
+| Bootstrapping | No |
+| Must wait for termination | Standard episodic MC does |
+| Bias for fixed-policy complete returns | None from bootstrapping |
+| Variance | Often high |
+| Continuing tasks | Require truncation, regeneration, or another objective |
 
 ---
 
-## 6. Temporal Difference Learning
+## 6. Temporal-Difference Learning
 
-### Plain English
+### Intuition first: learn before the episode ends
 
-TD learning combines the best of DP and MC:
-- Like MC: learns from experience (no model needed)
-- Like DP: bootstraps (updates estimates using other estimates, no need to wait for episode end)
+Temporal-difference learning combines sampling with bootstrapping.
 
-The key idea: instead of waiting for the full return $G_t$, approximate it using the **TD target**: $R_{t+1} + \gamma V(S_{t+1})$.
+Instead of waiting for the full return, TD uses the one-step target
 
-Analogy: predicting your commute time. MC waits until you arrive to update. TD updates every intersection — "I thought it'd take 30 min total; I've taken 10 min to get here, and from here it usually takes 15 more, so my new estimate is 25 min."
+$$
+R_{t+1}+\gamma V(S_{t+1}).
+$$
 
-### TD(0) Prediction
+It asks: “After observing one transition, how inconsistent was my old estimate with the reward plus my estimate of what comes next?”
 
-Update rule:
+### TD(0) prediction
 
-$$V(S_t) \leftarrow V(S_t) + \alpha \left[ R_{t+1} + \gamma V(S_{t+1}) - V(S_t) \right]$$
+The update is
 
-The quantity in brackets is the **TD error**:
+$$
+\boxed{
+V(S_t)
+\leftarrow
+V(S_t)
++
+\alpha
+\left[
+R_{t+1}
++
+\gamma(1-d_{t+1})V(S_{t+1})
+-
+V(S_t)
+\right].
+}
+$$
 
-$$\delta_t = R_{t+1} + \gamma V(S_{t+1}) - V(S_t)$$
+The TD error is
 
-- $R_{t+1} + \gamma V(S_{t+1})$: the TD target (one-step estimated return)
-- $V(S_t)$: current estimate
-- $\delta_t$: surprise — how much better/worse things turned out than expected
+$$
+\delta_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})V(S_{t+1})
+-
+V(S_t).
+$$
 
-### Why Tabular TD(0) Converges
+Here $d_{t+1}=1$ only for a true terminal transition.
 
-**Theorem.** Consider the finite discounted Markov reward process induced by a fixed policy $\pi$. Assume bounded rewards, $0\leq\gamma<1$, every state is updated infinitely often, and the step sizes $0<\alpha_n(s)\leq1$ used on the successive updates to each state satisfy
+### DP, MC, and TD as target choices
 
-$$\sum_n\alpha_n(s)=\infty,
+| Method | Target | Expected or sampled? | Bootstraps? |
+|---|---|---|---:|
+| DP | $\mathbb E[R_{t+1}+\gamma V(S_{t+1})\mid S_t=s]$ | Expected | Yes |
+| MC | $G_t$ | Sampled complete return | No |
+| TD(0) | $R_{t+1}+\gamma V(S_{t+1})$ | Sampled one-step | Yes |
+
+Two axes organize these methods:
+
+- **width:** average over all possible transitions or sample one branch;
+- **depth:** bootstrap after one step or continue to the end.
+
+### Why tabular TD(0) converges
+
+For a fixed policy, define the sampling noise
+
+$$
+M_{t+1}
+=
+R_{t+1}+\gamma V_t(S_{t+1})-(T^\pi V_t)(S_t).
+$$
+
+Conditioned on the history through $S_t$,
+
+$$
+\mathbb E[M_{t+1}\mid\mathcal F_t]=0.
+$$
+
+The asynchronous update can be written
+
+$$
+V_{t+1}(s)
+=
+V_t(s)
++
+\alpha_t(s)\mathbf 1\{S_t=s\}
+\left[
+(T^\pi V_t)(s)-V_t(s)+M_{t+1}
+\right].
+$$
+
+Its mean drift points toward the unique fixed point of the contraction $T^\pi$. Under bounded rewards, infinite state visitation, and per-state Robbins-Monro step sizes,
+
+$$
+V_t\xrightarrow{\mathrm{a.s.}}v_\pi.
+$$
+
+The proof uses asynchronous stochastic approximation. The assumptions are not optional:
+
+- constant learning rates generally produce a stationary error distribution rather than exact convergence;
+- a state visited only finitely often may retain arbitrary error;
+- nonstationary rewards or transitions violate the fixed-target theorem.
+
+### SARSA: on-policy TD control
+
+SARSA updates from the tuple
+
+$$
+(S_t,A_t,R_{t+1},S_{t+1},A_{t+1}).
+$$
+
+Its update is
+
+$$
+\boxed{
+Q(S_t,A_t)
+\leftarrow
+Q(S_t,A_t)
++
+\alpha
+\left[
+R_{t+1}
++
+\gamma(1-d_{t+1})Q(S_{t+1},A_{t+1})
+-
+Q(S_t,A_t)
+\right].
+}
+$$
+
+The next action $A_{t+1}$ is sampled from the current behavior policy. Therefore SARSA learns the value of the policy that actually includes exploration.
+
+### Q-learning: off-policy TD control
+
+Q-learning uses a greedy target regardless of the next behavior action:
+
+$$
+\boxed{
+Q(S_t,A_t)
+\leftarrow
+Q(S_t,A_t)
++
+\alpha
+\left[
+R_{t+1}
++
+\gamma(1-d_{t+1})\max_{a'}Q(S_{t+1},a')
+-
+Q(S_t,A_t)
+\right].
+}
+$$
+
+It is off-policy because:
+
+- the behavior policy may explore;
+- the target uses the greedy policy implied by $Q$.
+
+### Q-learning convergence theorem
+
+In a finite stationary MDP with bounded rewards and $\gamma<1$, tabular Q-learning converges almost surely to $q_*$ when:
+
+1. every state-action pair is updated infinitely often;
+2. each pair's step sizes satisfy
+
+$$
+\sum_n\alpha_n(s,a)=\infty,
 \qquad
-\sum_n\alpha_n(s)^2<\infty.
+\sum_n\alpha_n(s,a)^2<\infty.
 $$
 
-Under the usual sampling condition that transitions follow the stationary MDP dynamics (with an ergodic trajectory or independent episodic restarts), tabular TD(0) converges almost surely to $v_\pi$.
-
-**Proof roadmap.** Let $\mathcal{F}_t$ contain the history through $S_t$, and define the one-step sampling noise
-
-$$M_{t+1}=R_{t+1}+\gamma V_t(S_{t+1})-(T^\pi V_t)(S_t).$$
-
-The MDP sampling rule gives
-
-$$\mathbb{E}[M_{t+1}\mid\mathcal{F}_t]=0,$$
-
-so $M_{t+1}$ is a martingale-difference term. The componentwise TD update can therefore be written as
+Define the optimality operator on action values:
 
 $$
-V_{t+1}(s)=V_t(s)+\alpha_t(s)\mathbf{1}\{S_t=s\}
-\left[(T^\pi V_t)(s)-V_t(s)+M_{t+1}\right].
+(T^*Q)(s,a)
+=
+\mathbb E
+\left[
+R_{t+1}+\gamma\max_{a'}Q(S_{t+1},a')
+\mid S_t=s,A_t=a
+\right].
 $$
 
-After conditioning on the current state, its mean drift is $T^\pi V_t-V_t$. This drift points toward the unique fixed point $v_\pi$ because $T^\pi$ is a $\gamma$-contraction. Bounded rewards and $\gamma<1$ keep the iterates and the conditional noise variance bounded. Infinite visitation makes the update asynchronous rather than incomplete, while the two step-size sums ensure that the contraction is followed indefinitely but the accumulated noise is finite. The asynchronous stochastic-approximation convergence theorem then yields
+It is a $\gamma$-contraction in the sup norm. The sampled update is asynchronous stochastic approximation to its unique fixed point $q_*$.
 
-$$V_t\xrightarrow{\mathrm{a.s.}}v_\pi.$$
+The theorem does **not** cover finite replay, constant learning rates, nonstationary tasks, insufficient exploration, or neural networks.
 
-The Robbins–Monro step-size conditions are reviewed in Part VII; a full proof of the asynchronous stochastic-approximation theorem is beyond this chapter. The conditions are essential: a constant step size normally fluctuates around $v_\pi$, and a state updated only finitely many times can retain an arbitrary error.
+### Expected SARSA
 
-### TD vs. MC vs. DP: The Unifying View
-
-All three update toward a target. The difference is what that target is:
-
-| Method | Update target | Uses model? | Bootstraps? | Full episode? |
-|--------|--------------|------------|-------------|---------------|
-| DP | $\sum_a \pi(a|s)[r(s,a) + \gamma \sum_{s'} P(s'|s,a) V(s')]$ | Yes | Yes | No |
-| MC | $G_t$ (actual complete return) | No | No | Yes |
-| TD(0) | $R_{t+1} + \gamma V(S_{t+1})$ (sampled + bootstrap) | No | Yes | No |
-
-TD is a **sampled** version of DP's expected update, and a **bootstrapped** version of MC's complete return.
-
-![Backup diagrams contrasting the three methods (open circles = states, filled squares = actions, open square = terminal): DP backs up over all actions and all next states one step deep, MC samples a single trajectory all the way to the terminal $T$, and TD(0) samples one step then bootstraps from $V(s')$.](figures/02_dp_mc_td_backups.png)
-
-The two design choices behind every backup — how *wide* (sample one branch vs. average over all) and how *deep* (one step vs. full return) — span a 2D space in which DP, MC, TD, and exhaustive search sit at the corners.
-
-![The space of value-update methods: the horizontal axis is depth of backup (shallow TD to deep MC) and the vertical axis is width of backup (a single sampled branch to the full expected update); n-step TD and TD(λ) interpolate along the bottom edge between TD and MC.](figures/02_width_depth_spectrum.png)
-
-### SARSA (On-Policy TD Control)
-
-Learns $Q(s,a)$ while following the policy being improved.
-
-Name comes from the quintuple: $(S_t, A_t, R_{t+1}, S_{t+1}, A_{t+1})$
-
-$$Q(S_t, A_t) \leftarrow Q(S_t, A_t) + \alpha \left[ R_{t+1} + \gamma Q(S_{t+1}, A_{t+1}) - Q(S_t, A_t) \right]$$
-
-The agent selects $A_{t+1}$ from its current ε-greedy policy, then uses that actual next action in the update. This means SARSA's updates reflect the exploration the agent is doing.
-
-For a fixed policy, tabular SARSA is TD(0) on state-action pairs, so the preceding convergence proof applies to $q_\pi$. For control, convergence to $q_*$ additionally requires a **greedy-in-the-limit with infinite exploration (GLIE)** policy sequence, along with infinite state-action visitation and per-pair Robbins–Monro step sizes. The changing policy makes the control proof more involved than the fixed-policy TD argument.
-
-### Q-Learning (Off-Policy TD Control)
-
-The most important algorithm in tabular RL:
-
-$$Q(S_t, A_t) \leftarrow Q(S_t, A_t) + \alpha \left[ R_{t+1} + \gamma \max_{a'} Q(S_{t+1}, a') - Q(S_t, A_t) \right]$$
-
-Key difference from SARSA: the update uses $\max_{a'}$ regardless of what action was actually taken next. It therefore targets a greedy policy while another behavior policy may collect data. This does **not** mean exploration is irrelevant: the behavior policy must provide sufficient state-action coverage.
-
-**Tabular convergence theorem.** In a finite stationary MDP with bounded rewards and $0\leq\gamma<1$, Q-learning converges to $q_*$ with probability 1 when:
-1. every state-action pair is visited infinitely often; and
-2. the step sizes satisfy $0<\alpha_t(s,a)\leq1$, $\sum_t\alpha_t(s,a)=\infty$, and $\sum_t\alpha_t(s,a)^2<\infty$ for each pair, with the sums taken over its update times.
-
-The behavior policy may change over time and need not become greedy; for off-policy Q-learning, its theoretical job is to provide the required coverage.
-
-**Proof roadmap.** Define the optimality operator on action values by
+Expected SARSA replaces the sampled next action with an expectation under the target policy:
 
 $$
-(T^*Q)(s,a)=\mathbb{E}\!\left[R_{t+1}+\gamma\max_{a'}Q(S_{t+1},a')\mid S_t=s,A_t=a\right].
+\boxed{
+Q(S_t,A_t)
+\leftarrow
+Q(S_t,A_t)
++
+\alpha
+\left[
+R_{t+1}
++
+\gamma(1-d_{t+1})
+\sum_{a'}\pi(a'\mid S_{t+1})Q(S_{t+1},a')
+-
+Q(S_t,A_t)
+\right].
+}
 $$
 
-The max inequality used for value iteration shows that this operator is also a sup-norm contraction:
+Relative to SARSA, it removes next-action sampling variance. If $\pi$ is greedy, the target reduces to Q-learning.
 
-$$\|T^*Q_1-T^*Q_2\|_\infty\leq\gamma\|Q_1-Q_2\|_\infty.$$
+### Worked example: cliff walking
 
-Now isolate the sample noise,
-
-$$
-M_{t+1}=R_{t+1}+\gamma\max_{a'}Q_t(S_{t+1},a')
--(T^*Q_t)(S_t,A_t),
-$$
-
-where $\mathcal{F}_t$ now includes the history through $(S_t,A_t)$. This noise satisfies $\mathbb{E}[M_{t+1}\mid\mathcal{F}_t]=0$. The update of the sampled pair becomes
-
-$$
-Q_{t+1}(s,a)=Q_t(s,a)+\alpha_t(s,a)\mathbf{1}\{(S_t,A_t)=(s,a)\}
-\left[(T^*Q_t)(s,a)-Q_t(s,a)+M_{t+1}\right].
-$$
-
-This is asynchronous stochastic approximation to the unique fixed point of the contraction $T^*$, namely $q_*$. Bounded rewards give bounded conditional noise variance, infinite visitation updates every component indefinitely, and the Robbins–Monro conditions suppress the accumulated noise. The same convergence theorem used for tabular TD therefore gives $Q_t\to q_*$ almost surely. Notice what the proof does **not** say: finite replay, constant learning rates, nonstationary rewards, or insufficient exploration do not satisfy this theorem.
-
-At a terminal transition, the bootstrap term is zero. In code, write the target as
-
-$$Y_t=R_{t+1}+\gamma(1-d_{t+1})\max_{a'}Q(S_{t+1},a'),$$
-
-where $d_{t+1}=1$ for a true terminal state. A time-limit truncation normally requires bootstrapping rather than setting $d_{t+1}=1$.
-
-### SARSA vs. Q-Learning: The Cliff Walk Example
-
-```
+```text
 +--+--+--+--+--+--+--+--+--+--+--+--+
 | S|  |  |  |  |  |  |  |  |  |  | G|
 +--+--+--+--+--+--+--+--+--+--+--+--+
@@ -525,78 +724,158 @@ where $d_{t+1}=1$ for a true terminal state. A time-limit truncation normally re
 +--+--+--+--+--+--+--+--+--+--+--+--+
 ```
 
-CC = cliff (reward -100, back to start). Step = -1. Goal = G.
+Each step gives $-1$. Entering the cliff gives $-100$ and returns the agent to the start.
 
-- **Q-learning** learns the optimal path: right along the cliff edge (shortest)
-- **SARSA** learns a safer path: goes up, across, then down (because it accounts for the ε-greedy exploration that might slip into the cliff)
+- Q-learning targets the greedy policy and learns the shortest path along the cliff edge.
+- SARSA evaluates the exploratory policy. With persistent $\varepsilon$-greedy behavior, cliff-edge states are risky because exploratory actions can fall into the cliff.
 
-Q-learning learns π* but the *behavior* during learning is worse. SARSA learns a sub-optimal but safer policy that works well given ongoing exploration.
+This example separates two questions:
 
-![Cliff walking gridworld: Q-learning learns the optimal but risky path hugging the cliff edge (reward $-100$ on a fall), while SARSA learns a safer detour up and around because its updates account for the ε-greedy exploration that could slip off the edge.](figures/02_cliff_walk.png)
+1. Which greedy policy is optimal?
+2. Which learning behavior performs well while exploration remains active?
 
-![Online learning curves on the cliff: because Q-learning's ε-greedy behavior occasionally steps off the cliff edge it has been hugging, its sum of rewards per episode is lower and more variable than SARSA's throughout training — even though Q-learning has actually learned the optimal policy.](figures/02_sarsa_vs_qlearning.png)
+Q-learning can learn the optimal greedy policy while accumulating worse online return during training.
 
-### Expected SARSA
+### $n$-step TD
 
-A middle ground — uses the expected value over all actions under the policy:
+The $n$-step return is
 
-$$Q(S_t, A_t) \leftarrow Q(S_t, A_t) + \alpha \left[ R_{t+1} + \gamma \sum_{a'} \pi(a'|S_{t+1}) Q(S_{t+1}, a') - Q(S_t, A_t) \right]$$
+$$
+G_t^{(n)}
+=
+\sum_{k=0}^{n-1}\gamma^kR_{t+k+1}
++
+\gamma^nV(S_{t+n}),
+$$
 
-Lower variance than SARSA, same bias. When π is greedy, Expected SARSA = Q-learning.
+with the bootstrap omitted if the episode terminates first.
 
-### n-step TD Methods
+The update is
 
-TD(0) looks one step ahead. MC looks all steps ahead. n-step TD is in between:
+$$
+V(S_t)
+\leftarrow
+V(S_t)+\alpha[G_t^{(n)}-V(S_t)].
+$$
 
-$$G_t^{(n)} = R_{t+1} + \gamma R_{t+2} + \cdots + \gamma^{n-1} R_{t+n} + \gamma^n V(S_{t+n})$$
+- $n=1$ gives TD(0);
+- $n$ equal to the remaining episode length gives Monte Carlo;
+- intermediate $n$ trades bootstrap bias against sampling variance.
 
-$$V(S_t) \leftarrow V(S_t) + \alpha \left[ G_t^{(n)} - V(S_t) \right]$$
+### TD($\lambda$): averaging backup lengths
 
-- $n = 1$: TD(0)
-- $n$ equal to the remaining episode length: Monte Carlo
-- Intermediate $n$: often works best in practice
+The forward-view $\lambda$-return for an episode ending at $T$ is
 
-![The n-step backup spectrum: each column is a backup diagram of increasing depth, from $n=1$ (TD(0), one step then bootstrap) through $n=2, 3$ to $n=\infty$ (Monte Carlo, all the way to the terminal $T$); larger $n$ means deeper lookahead and less bootstrapping.](figures/02_nstep_spectrum.png)
+$$
+G_t^\lambda
+=
+(1-\lambda)
+\sum_{n=1}^{T-t-1}\lambda^{n-1}G_t^{(n)}
++
+\lambda^{T-t-1}G_t^{(T-t)}.
+$$
 
-### TD(λ) and Eligibility Traces
+At the endpoints:
 
-Instead of picking one $n$, average over all n-step returns weighted by $\lambda$:
+$$
+\lambda=0\Rightarrow G_t^\lambda=G_t^{(1)},
+$$
 
-**λ-return:**
+$$
+\lambda=1\Rightarrow G_t^\lambda=G_t.
+$$
 
-For an episode ending at $T$, the forward-view return is
+### Eligibility traces
 
-$$G_t^\lambda=(1-\lambda)\sum_{n=1}^{T-t-1}\lambda^{n-1}G_t^{(n)}+\lambda^{T-t-1}G_t^{(T-t)}.$$
+The backward view implements the same credit assignment online. For accumulating traces,
 
-- $\lambda = 0$: TD(0)
-- $\lambda = 1$: MC
+$$
+e_t(s)
+=
+\gamma\lambda e_{t-1}(s)+\mathbf 1\{S_t=s\}.
+$$
 
-**Eligibility traces** provide an efficient online implementation. Each state maintains a trace $e_t(s)$:
+Then update every state:
 
-$$e_0(s) = 0$$
-$$e_t(s) = \gamma \lambda \, e_{t-1}(s) + \mathbf{1}[S_t = s]$$
+$$
+V(s)
+\leftarrow
+V(s)+\alpha\delta_t e_t(s).
+$$
 
-Update rule (applied to ALL states each step):
+A trace is a decaying memory of recent states. When a TD error occurs, recently visited states receive more credit.
 
-$$V(s) \leftarrow V(s) + \alpha \, \delta_t \, e_t(s)$$
+> [!NOTE]
+> Forward-view and backward-view equivalence is exact in the offline episodic case with matching definitions. Online variants such as true-online TD($\lambda$) handle changing weights more carefully.
 
-The trace marks states as "eligible" for credit. Recently visited states get more of the TD error. This allows information to propagate backward through the episode without waiting for it to finish.
+---
 
-![Accumulating eligibility trace for a single state: each visit adds $1$ to the trace, which then decays geometrically by $\gamma\lambda$ every step; revisits before the trace has fully decayed stack on top of the residual, so frequently visited states accumulate more credit.](figures/02_eligibility_trace.png)
+## Common misconceptions
+
+### “Off-policy means exploration is unnecessary”
+
+Off-policy learning separates the target policy from the behavior policy. The behavior policy still must visit every state-action pair needed by the target.
+
+### “TD is biased and Monte Carlo is unbiased, so MC is always better”
+
+TD targets can be biased because they bootstrap, but their lower variance and online updates can produce better finite-sample learning. The correct question is the bias-variance tradeoff under the task's horizon and noise.
+
+### “Pseudocode convergence follows from the Bellman contraction”
+
+The contraction proves convergence of the exact operator. Sampled algorithms also need stochastic-approximation conditions. Function approximation introduces further complications.
+
+### “A terminal flag and a timeout are interchangeable”
+
+A true terminal state has no future return. A time-limit cutoff may hide a continuing future and usually retains a bootstrap term.
+
+---
+
+## Chapter summary
+
+| Method | Model | Samples | Bootstrap | Target policy |
+|---|---:|---:|---:|---|
+| Policy evaluation | Required | No | Yes | Fixed $\pi$ |
+| Value iteration | Required | No | Yes | Greedy |
+| Monte Carlo | No | Yes | No | Usually on-policy; IS enables off-policy |
+| TD(0) | No | Yes | Yes | Fixed $\pi$ |
+| SARSA | No | Yes | Yes | Current behavior policy |
+| Q-learning | No | Yes | Yes | Greedy target policy |
+| Expected SARSA | No | Yes | Yes | User-specified target policy |
+
+The unifying question is: **what target is used to correct the current estimate?**
 
 ---
 
 ## Knowledge check and exercises
 
-1. Prove that $T^*$ is a $\gamma$-contraction in the sup norm.
-2. Show that a policy stable under exact greedy improvement satisfies the Bellman optimality equation, and explain where finiteness and tie-breaking enter the termination proof.
-3. For every-visit MC, derive $\mathbb{E}[H_i(s)]=v_\pi(s)\mathbb{E}[N_i(s)]$ and identify the assumptions needed for the ratio strong law.
-4. Verify that the noise terms in the TD(0) and Q-learning proof roadmaps have conditional mean zero.
-5. Derive Expected SARSA and show that it reduces to Q-learning under a greedy target policy.
-6. **Implementation:** reproduce the 4×4 Gridworld values, then compare SARSA and Q-learning on Cliff Walking using independent runs and uncertainty bands.
+### Conceptual
 
-**Primary readings:** Sutton and Barto, Chapters 4–7 and 12; Watkins and Dayan (1992), “Q-learning”; Jaakkola, Jordan, and Singh (1994), “On the Convergence of Stochastic Iterative Dynamic Programming Algorithms”; Tsitsiklis (1994), “Asynchronous Stochastic Approximation and Q-Learning.”
+1. Explain the difference between a Bellman equation and a Bellman update.
+2. Why can policy iteration change policies with equal values unless ties are handled consistently?
+3. Explain why every-visit returns within one episode are not i.i.d.
+4. Compare the behavior learned by SARSA and Q-learning in cliff walking.
+5. Explain why a constant learning rate is sensible in a nonstationary task even though it violates exact-convergence conditions.
 
----
+### Derivations
 
-*Next: Part III — Function Approximation (scaling beyond tables)*
+6. Prove that $T^*$ is a $\gamma$-contraction in the sup norm.
+7. Derive the residual error bound from $\Delta_k=\|v_{k+1}-v_k\|_\infty$.
+8. Show that Expected SARSA becomes Q-learning under a greedy target policy.
+9. Verify that the Q-learning sampling noise has conditional mean zero.
+10. Derive the forward-view $\lambda$-return weights and show that they sum to one.
+
+### Implementation
+
+11. Reproduce the $4\times4$ gridworld values with synchronous and in-place policy evaluation.
+12. Compare policy iteration, modified policy iteration, and value iteration by counting Bellman backups rather than only outer loops.
+13. Implement first-visit and every-visit MC prediction and show uncertainty across independent episodes.
+14. Compare SARSA, Expected SARSA, and Q-learning on cliff walking across multiple seeds.
+15. Add unit tests for terminal and truncation targets.
+16. Implement $n$-step TD for several $n$ and plot error against both environment steps and wall-clock time.
+
+### Primary readings
+
+- Sutton and Barto, *Reinforcement Learning: An Introduction*, Chapters 4–7 and 12.
+- Christopher Watkins and Peter Dayan, “Q-learning” (1992).
+- Tommi Jaakkola, Michael Jordan, and Satinder Singh, “On the Convergence of Stochastic Iterative Dynamic Programming Algorithms” (1994).
+- John Tsitsiklis, “Asynchronous Stochastic Approximation and Q-Learning” (1994).

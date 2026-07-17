@@ -1,339 +1,1493 @@
-# Part IV: Policy-Based Methods
-
----
+# Part IV — Policy-Based Methods
 
 ## Learning objectives
 
 By the end of this chapter, you should be able to:
 
-- derive the score-function policy gradient under a stated objective;
-- distinguish a variance-reducing baseline from a bootstrapped critic;
-- explain what TRPO constrains and what PPO clipping does—and does not—guarantee; and
-- compare stochastic and deterministic actor-critic methods for continuous control.
+- derive the score-function policy gradient from a trajectory objective;
+- explain why reward-to-go and state-dependent baselines reduce variance without changing the expected gradient;
+- distinguish a baseline from a bootstrapped critic;
+- derive Generalized Advantage Estimation and interpret its bias-variance tradeoff;
+- derive the local natural-gradient step and explain the motivation behind TRPO;
+- explain exactly what PPO clipping changes—and what it does not guarantee;
+- compare stochastic and deterministic actor-critic methods for continuous control;
+- derive the central update equations for DDPG, TD3, and Soft Actor-Critic.
 
-**Prerequisites:** Parts I–III, multivariable calculus, and probability densities.
+### Standing assumptions and notation
 
-## 9. Policy Gradient Methods
+Unless stated otherwise, we consider a discounted episodic MDP with initial-state distribution $\rho_0$, differentiable policy $\pi_\theta$, bounded rewards, and either a finite horizon or $0\leq\gamma<1$.
 
-The policy-optimization landscape branches from a single idea — optimize the policy directly — into a family of algorithms tailored to discrete vs. continuous actions and on- vs. off-policy learning.
+A trajectory is
 
-![Family tree of policy optimization methods, from REINFORCE through Actor-Critic to the PPO, TD3, and SAC branches.](figures/04_algorithm_family_tree.png)
+$$
+\tau=(S_0,A_0,R_1,S_1,A_1,R_2,\ldots,S_T),
+$$
 
-### Plain English
+and the return from time $t$ is
 
-Instead of learning a value function and deriving a policy from it (indirect), why not optimize the policy **directly**? Parameterize the policy as $\pi(a|s; \boldsymbol{\theta})$ and adjust θ to maximize expected return.
+$$
+G_t=\sum_{k=0}^{T-t-1}\gamma^kR_{t+k+1}.
+$$
 
-Why go direct?
-- **Continuous actions:** A value-based method needs $\arg\max_a Q(s,a)$ which requires solving an optimization problem at every step for continuous action spaces. A policy network just outputs the action directly.
-- **Stochastic policies:** Sometimes the optimal policy IS stochastic (rock-paper-scissors, partially observable environments). Value-based methods produce deterministic policies.
-- **Smoother optimization:** Small changes in θ produce small changes in policy behavior. With value-based methods, a tiny change in Q can flip the argmax completely.
+The terminal indicator $d_{t+1}$ equals $1$ only for a true terminal transition. A time-limit truncation is recorded separately and normally retains a bootstrap term.
 
-![Value-based methods learn Q and take a discrete argmax, while policy-based methods output an action distribution directly — handling continuous actions naturally.](figures/04_value_vs_policy.png)
+---
 
-### Policy Parameterization
+## 9. Policy-Gradient Methods
 
-**Discrete actions — Softmax policy:**
+### Intuition first: learn the decision rule directly
 
-$$\pi(a|s; \boldsymbol{\theta}) = \frac{e^{h(s,a; \boldsymbol{\theta})}}{\sum_{a'} e^{h(s,a'; \boldsymbol{\theta})}}$$
+Value-based methods learn how good actions are and then derive a policy by selecting a high-value action. Policy-based methods parameterize the decision rule itself:
 
-where $h(s,a;\boldsymbol{\theta})$ is a preference function (e.g., linear: $\boldsymbol{\theta}^\top \mathbf{x}(s,a)$, or a neural net).
+$$
+\pi_\theta(a\mid s).
+$$
 
-**Continuous actions — Gaussian policy:**
+The parameters are adjusted so that trajectories with larger return become more likely.
 
-$$\pi(a|s;\boldsymbol\theta)=\frac{1}{\sigma_\theta(s)\sqrt{2\pi}}\exp\left[-\frac{(a-\mu_\theta(s))^2}{2\sigma_\theta(s)^2}\right].$$
+This direct approach is especially useful when:
 
-The network outputs $\mu_\theta(s)$ and usually $\log\sigma_\theta(s)$ for numerical stability. For vector actions, a common choice is a diagonal multivariate Gaussian. Bounded-control implementations often sample an unconstrained Gaussian variable and pass it through $\tanh$; likelihoods must then include the change-of-variables correction.
+- actions are continuous and computing $\arg\max_a Q(s,a)$ is difficult;
+- the desired policy should remain stochastic;
+- smooth changes in action probabilities are preferable to abrupt argmax switches;
+- the policy must represent structured distributions, such as correlated or bounded controls.
 
-![A Gaussian policy: the network maps each state to a mean and standard deviation, defining a bell curve over the continuous action axis — narrow when confident, wide when uncertain.](figures/04_gaussian_policy.png)
+The central question is therefore:
 
-### The Objective
+> How do we differentiate expected return when changing the policy also changes the distribution of every future state and action?
 
-Let $S_0\sim\rho_0$. For the discounted episodic objective,
+The policy-gradient theorem supplies the answer.
 
-$$J(\boldsymbol{\theta}) = \mathbb{E}_{\tau \sim \pi_\theta,\,S_0\sim\rho_0}\left[ \sum_{t=0}^{T-1} \gamma^t R_{t+1} \right].$$
+### Policy parameterizations
 
-where $\tau = (S_0, A_0, R_1, S_1, A_1, \ldots)$ is a trajectory.
+#### Discrete actions: softmax policy
 
-Define the unnormalized discounted occupancy
+Let $h_\theta(s,a)$ be an action preference or logit. Define
 
-$$d_{\pi,\rho_0}^{\gamma}(s)=\sum_{t=0}^{\infty}\gamma^t\Pr_\pi(S_t=s,\,t<T\mid S_0\sim\rho_0).$$
+$$
+\pi_\theta(a\mid s)
+=
+\frac{\exp h_\theta(s,a)}
+{\sum_{a'}\exp h_\theta(s,a')}.
+$$
 
-The event $t<T$ stops occupancy at a terminal state; for continuing tasks take $T=\infty$.
+For numerical stability, implementations subtract the largest logit before exponentiating.
 
-Average-reward continuing tasks use a different objective and stationary distribution; the two conventions should not be mixed silently.
+For a linear preference,
 
-### The Policy Gradient Theorem
+$$
+h_\theta(s,a)=\theta^\top x(s,a).
+$$
 
-The fundamental result that makes policy optimization tractable:
+The score function has the useful form
 
-$$\boxed{\nabla_\theta J(\boldsymbol{\theta})=\sum_s d_{\pi,\rho_0}^{\gamma}(s)\sum_a\pi_\theta(a\mid s)q_\pi(s,a)\nabla_\theta\log\pi_\theta(a\mid s)}.$$
+$$
+\nabla_\theta\log\pi_\theta(a\mid s)
+=
+x(s,a)-\sum_{a'}\pi_\theta(a'\mid s)x(s,a').
+$$
 
-**Why is this remarkable?** The occupancy depends on $\theta$ through every preceding action, yet the final estimator does not require an explicit derivative of the occupancy. Sampling trajectories supplies the correct weighting.
+The gradient therefore increases the selected action's features relative to the policy-weighted average.
 
-**Proof:**
+#### Continuous actions: Gaussian policy
 
-Starting from $J(\theta)=\mathbb E_{S_0\sim\rho_0}[v_\pi(S_0)]$:
+For a scalar action, a common policy is
 
-$$\nabla_\theta v_\pi(s) = \nabla_\theta \left[ \sum_a \pi(a|s;\boldsymbol{\theta}) q_\pi(s,a) \right]$$
+$$
+A\mid S=s
+\sim
+\mathcal N\!\left(\mu_\theta(s),\sigma_\theta(s)^2\right).
+$$
 
-$$= \sum_a \left[ \nabla_\theta \pi(a|s;\boldsymbol{\theta}) \cdot q_\pi(s,a) + \pi(a|s;\boldsymbol{\theta}) \cdot \nabla_\theta q_\pi(s,a) \right]$$
+Its density is
 
-Expanding $q_\pi(s,a) = r(s,a) + \gamma \sum_{s'} P(s'|s,a) v_\pi(s')$ and recursing:
+$$
+\pi_\theta(a\mid s)
+=
+\frac{1}{\sigma_\theta(s)\sqrt{2\pi}}
+\exp\left(
+-\frac{(a-\mu_\theta(s))^2}{2\sigma_\theta(s)^2}
+\right).
+$$
 
-$$\nabla_\theta v_\pi(s) = \sum_a \nabla_\theta \pi(a|s;\boldsymbol{\theta}) q_\pi(s,a) + \gamma \sum_a \pi(a|s;\boldsymbol{\theta}) \sum_{s'} P(s'|s,a) \nabla_\theta v_\pi(s')$$
+For vector actions, a diagonal Gaussian is common:
 
-Unrolling the recursion from the initial-state distribution gives:
+$$
+A\mid S=s
+\sim
+\mathcal N\!\left(\mu_\theta(s),\operatorname{diag}(\sigma_\theta(s)^2)\right).
+$$
 
-$$\nabla_\theta J = \sum_s d_{\pi,\rho_0}^{\gamma}(s) \sum_a \nabla_\theta \pi(a|s;\boldsymbol{\theta}) \, q_\pi(s,a).$$
+Networks usually output $\log\sigma_\theta(s)$ rather than $\sigma_\theta(s)$ directly.
 
-Using the log-derivative trick: $\nabla_\theta \pi = \pi \cdot \nabla_\theta \ln \pi$:
+For bounded actions, one often samples an unconstrained variable
 
-$$= \sum_s d_{\pi,\rho_0}^{\gamma}(s) \sum_a \pi(a|s;\boldsymbol{\theta}) \, q_\pi(s,a) \, \nabla_\theta \ln \pi(a|s;\boldsymbol{\theta}).$$
+$$
+U=\mu_\theta(s)+\sigma_\theta(s)\odot\varepsilon,
+\qquad
+\varepsilon\sim\mathcal N(0,I),
+$$
 
-This is the stated theorem. Equivalently, one may write an expectation over time with the matching $\gamma^t$ weighting. $\blacksquare$
+and applies
 
-### REINFORCE Algorithm
+$$
+A=\tanh U.
+$$
 
-The simplest policy gradient method. Use the actual return $G_t$ as an unbiased estimate of $q_\pi(S_t, A_t)$:
+The log density must then include the change-of-variables correction:
 
-For the discounted start-state objective used above,
+$$
+\log\pi_\theta(a\mid s)
+=
+\log p_\theta(u\mid s)
+-
+\sum_j\log\left(1-\tanh^2u_j\right),
+$$
 
-$$\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t + \alpha \,\gamma^t G_t \, \nabla_\theta \ln \pi(A_t | S_t; \boldsymbol{\theta}_t).$$
+up to the numerical stabilization used in code.
 
-Some presentations omit $\gamma^t$ because they optimize a different time-weighted objective. Either convention is valid when stated consistently.
+> [!WARNING]
+> Clipping a Gaussian sample to the action bounds is not equivalent to using a correctly normalized bounded distribution. The mismatch can bias likelihood-ratio calculations.
 
+### The start-state objective
+
+Define
+
+$$
+J(\theta)
+=
+\mathbb E_{\tau\sim p_\theta}
+\left[
+\sum_{t=0}^{T-1}\gamma^tR_{t+1}
+\right].
+$$
+
+The trajectory density factorizes as
+
+$$
+p_\theta(\tau)
+=
+\rho_0(S_0)
+\prod_{t=0}^{T-1}
+\pi_\theta(A_t\mid S_t)
+P(S_{t+1},R_{t+1}\mid S_t,A_t).
+$$
+
+Only the policy factors depend on $\theta$. The environment dynamics do not need to be differentiable.
+
+### The log-derivative identity
+
+For any positive differentiable density $p_\theta(x)$,
+
+$$
+\nabla_\theta p_\theta(x)
+=
+p_\theta(x)\nabla_\theta\log p_\theta(x).
+$$
+
+This follows from
+
+$$
+\nabla_\theta\log p_\theta(x)
+=
+\frac{\nabla_\theta p_\theta(x)}{p_\theta(x)}.
+$$
+
+It converts a derivative of a probability into an expectation involving a score function.
+
+### Trajectory-level policy-gradient derivation
+
+Let
+
+$$
+R(\tau)=\sum_{t=0}^{T-1}\gamma^tR_{t+1}.
+$$
+
+Then
+
+$$
+\begin{aligned}
+\nabla_\theta J(\theta)
+&=
+\nabla_\theta\int p_\theta(\tau)R(\tau)\,d\tau\\
+&=
+\int p_\theta(\tau)
+\nabla_\theta\log p_\theta(\tau)
+R(\tau)\,d\tau\\
+&=
+\mathbb E_{\tau\sim p_\theta}
+\left[
+R(\tau)\nabla_\theta\log p_\theta(\tau)
+\right].
+\end{aligned}
+$$
+
+Because the environment terms are independent of $\theta$,
+
+$$
+\nabla_\theta\log p_\theta(\tau)
+=
+\sum_{t=0}^{T-1}
+\nabla_\theta\log\pi_\theta(A_t\mid S_t).
+$$
+
+Therefore
+
+$$
+\nabla_\theta J(\theta)
+=
+\mathbb E
+\left[
+\sum_{t=0}^{T-1}
+\nabla_\theta\log\pi_\theta(A_t\mid S_t)
+R(\tau)
+\right].
+$$
+
+This estimator is correct but unnecessarily noisy: an action at time $t$ cannot causally influence rewards that occurred before time $t$.
+
+### Causality and reward-to-go
+
+The expected contribution of past rewards vanishes. Replacing total trajectory return with the future return gives
+
+$$
+\boxed{
+\nabla_\theta J(\theta)
+=
+\mathbb E
+\left[
+\sum_{t=0}^{T-1}
+\gamma^tG_t
+\nabla_\theta\log\pi_\theta(A_t\mid S_t)
+\right].
+}
+$$
+
+The factor $\gamma^t$ appears because $G_t$ discounts relative to time $t$, whereas the start-state objective discounts relative to time $0$.
+
+Some texts omit $\gamma^t$. They are usually using a different time-weighted objective or sampling convention. Both forms can be valid, but the objective and estimator must be matched explicitly.
+
+### Discounted occupancy measure
+
+Define the unnormalized discounted state occupancy
+
+$$
+d_{\pi,\rho_0}^\gamma(s)
+=
+\sum_{t=0}^{\infty}
+\gamma^t
+\Pr_\pi(S_t=s,\,t<T\mid S_0\sim\rho_0).
+$$
+
+The policy-gradient theorem can then be written as
+
+$$
+\boxed{
+\nabla_\theta J(\theta)
+=
+\sum_s d_{\pi,\rho_0}^\gamma(s)
+\sum_a
+\pi_\theta(a\mid s)
+q_\pi(s,a)
+\nabla_\theta\log\pi_\theta(a\mid s).
+}
+$$
+
+Equivalently,
+
+$$
+\nabla_\theta J(\theta)
+=
+\mathbb E_{s\sim d_\pi^\gamma,\,a\sim\pi_\theta}
+\left[
+q_\pi(s,a)\nabla_\theta\log\pi_\theta(a\mid s)
+\right],
+$$
+
+where the expectation notation absorbs the unnormalized occupancy convention.
+
+### Why the theorem matters
+
+The occupancy distribution depends on $\theta$ through every earlier action. Yet the final expression does not require differentiating the transition dynamics or explicitly differentiating the occupancy measure. Sampling trajectories automatically weights states according to how often the current policy reaches them.
+
+This is powerful, but it also creates an important limitation:
+
+> The gradient improves performance under the states the current policy visits. It does not directly optimize behavior in states the current policy never reaches.
+
+### REINFORCE
+
+REINFORCE replaces $q_\pi(S_t,A_t)$ with the sampled return $G_t$:
+
+$$
+\boxed{
+\theta
+\leftarrow
+\theta
++
+\alpha\gamma^tG_t
+\nabla_\theta\log\pi_\theta(A_t\mid S_t).
+}
+$$
+
+A complete episodic version is:
+
+```text
+for each episode:
+    generate a trajectory with pi_theta
+    compute returns G_t by a backward pass
+    for t = 0, ..., T - 1:
+        theta <- theta
+                 + alpha * gamma^t * G_t
+                 * grad_theta log pi_theta(A_t | S_t)
 ```
-For each episode:
-    Generate trajectory τ = (s₀, a₀, r₁, s₁, ..., sT)
-    For t = 0, 1, ..., T-1:
-        Compute Gₜ = Σ γᵏ rₜ₊ₖ₊₁
-        θ ← θ + α γᵗ Gₜ ∇ ln π(aₜ|sₜ; θ)
-```
 
-**Problem:** Very high variance. $G_t$ depends on all future randomness (stochastic policy + stochastic transitions). This makes learning slow and unstable.
+REINFORCE is conceptually clean and unbiased under the stated objective, but often has high variance because each update depends on a full stochastic return.
 
-### Variance Reduction: Baselines
+### A one-state example
 
-Key insight: we can subtract any function $b(s)$ that doesn't depend on the action without introducing bias:
+Suppose a one-state bandit has two actions:
 
-$$\nabla_\theta J = \mathbb{E}_\pi \left[ (q_\pi(S_t, A_t) - b(S_t)) \nabla_\theta \ln \pi(A_t|S_t;\boldsymbol{\theta}) \right]$$
+$$
+\mathbb E[R\mid a_1]=3,
+\qquad
+\mathbb E[R\mid a_2]=1.
+$$
 
-**Proof of unbiasedness:**
+Let the policy be logistic:
 
-$$\sum_s d_{\pi,\rho_0}^{\gamma}(s)b(s)\sum_a\pi(a\mid s)\nabla_\theta\log\pi(a\mid s)=\sum_s d_{\pi,\rho_0}^{\gamma}(s)b(s)\nabla_\theta\underbrace{\sum_a\pi(a\mid s)}_{=1}=0.$$
+$$
+\pi_\theta(a_1)=\sigma(\theta),
+\qquad
+\pi_\theta(a_2)=1-\sigma(\theta).
+$$
 
-The optimal baseline (minimizing variance) is approximately:
+Then
 
-$$b^*(s) \approx \mathbb{E}[G_t^2 \cdot \|\nabla \ln \pi\|^2 | S_t = s] / \mathbb{E}[\|\nabla \ln \pi\|^2 | S_t = s]$$
+$$
+J(\theta)=3\sigma(\theta)+1\bigl(1-\sigma(\theta)\bigr)
+=1+2\sigma(\theta),
+$$
 
-In practice, using $b(s) = V(s) \approx v_\pi(s)$ works very well and gives us the **advantage**:
+so
 
-$$A_\pi(s,a) = q_\pi(s,a) - v_\pi(s)$$
+$$
+\nabla_\theta J(\theta)
+=2\sigma(\theta)(1-\sigma(\theta))>0.
+$$
 
-Intuition: the advantage says "how much better is this action compared to what I usually do from this state?" Positive advantage = better than average, negative = worse.
+The score-function estimator gives the same expected direction:
 
-### Actor-Critic Methods
+$$
+\mathbb E\left[R\nabla_\theta\log\pi_\theta(A)\right]
+=
+\nabla_\theta J(\theta).
+$$
 
-Maintain two networks:
-- **Actor** $\pi(a|s; \boldsymbol{\theta})$: the policy
-- **Critic** $\hat{v}(s; \mathbf{w})$: approximates $v_\pi$ (serves as baseline and bootstrap)
+Individual samples are noisy, but their average points toward increasing the probability of $a_1$.
 
-![Actor-Critic architecture: the actor picks actions and the critic estimates state value; their shared TD error δ updates both networks within the environment interaction loop.](figures/04_actor_critic.png)
+### Variance reduction with state-dependent baselines
 
-Update:
+For any function $b(s)$ that does not depend on the sampled action,
 
-$$\delta_t = R_{t+1} + \gamma(1-d_{t+1})\hat{v}(S_{t+1}; \mathbf{w}) - \hat{v}(S_t; \mathbf{w})$$
-$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha_w \, \delta_t \, \nabla_w \hat{v}(S_t; \mathbf{w})$$
-$$\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t + \alpha_\theta \, \delta_t \, \nabla_\theta \ln \pi(A_t|S_t; \boldsymbol{\theta})$$
+$$
+\mathbb E_{A\sim\pi_\theta(\cdot\mid s)}
+\left[
+ b(s)\nabla_\theta\log\pi_\theta(A\mid s)
+\right]
+=0.
+$$
 
-If the critic is exact, the conditional expectation of the TD error is the advantage:
+Proof:
 
-$$\mathbb{E}[\delta_t\mid S_t=s,A_t=a]=r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_\pi(s')-v_\pi(s)=A_\pi(s,a).$$
+$$
+\begin{aligned}
+\sum_a\pi_\theta(a\mid s)b(s)
+\nabla_\theta\log\pi_\theta(a\mid s)
+&=
+b(s)\sum_a\nabla_\theta\pi_\theta(a\mid s)\\
+&=
+b(s)\nabla_\theta\sum_a\pi_\theta(a\mid s)\\
+&=b(s)\nabla_\theta 1\\
+&=0.
+\end{aligned}
+$$
 
-With an approximate critic, $\delta_t$ is generally biased as an advantage estimator. This is the price paid for lower variance and online bootstrapping.
+Therefore
 
-Benefits over REINFORCE:
-- Lower variance (single-step TD error vs. full return)
-- Online (updates every step, not only at episode end)
-- Works for continuing tasks
+$$
+\boxed{
+\nabla_\theta J(\theta)
+=
+\mathbb E
+\left[
+\sum_t\gamma^t
+\left(G_t-b(S_t)\right)
+\nabla_\theta\log\pi_\theta(A_t\mid S_t)
+\right].
+}
+$$
+
+A poor state-only baseline can fail to reduce variance, but it does not bias the expected gradient.
+
+### Why the value function is a natural baseline
+
+Choosing
+
+$$
+b(s)=v_\pi(s)
+$$
+
+gives the advantage
+
+$$
+A_\pi(s,a)=q_\pi(s,a)-v_\pi(s).
+$$
+
+The advantage asks:
+
+> Was this action better or worse than what the policy usually achieves from this state?
+
+The value baseline removes the large state-dependent component of return that is common across actions.
+
+#### Numerical intuition
+
+Suppose two actions yield returns near $100$:
+
+- $a_1$: return $101$;
+- $a_2$: return $99$.
+
+Raw returns are large and both are positive. With baseline $b=100$, the learning signals become $+1$ and $-1$, exposing the action-relevant difference while removing the common level.
+
+### The minimum-variance scalar baseline
+
+For score vector
+
+$$
+z=\nabla_\theta\log\pi_\theta(A\mid s),
+$$
+
+one scalar state baseline that minimizes the conditional second moment is
+
+$$
+\boxed{
+b^*(s)
+=
+\frac{\mathbb E\left[q_\pi(s,A)\|z\|^2\mid S=s\right]}
+{\mathbb E\left[\|z\|^2\mid S=s\right]}.
+}
+$$
+
+This is not generally identical to $v_\pi(s)$ because actions with larger score norms contribute more to gradient variance. The value function remains a practical and usually effective approximation.
+
+### Baseline versus critic: the crucial distinction
+
+Consider two estimators.
+
+#### Monte Carlo return with a baseline
+
+$$
+\hat g_t
+=
+\gamma^t
+\left(G_t-b(S_t)\right)
+\nabla_\theta\log\pi_\theta(A_t\mid S_t).
+$$
+
+As long as $b$ is state-only, the estimator remains unbiased even if $b$ is inaccurate.
+
+#### Bootstrapped TD advantage
+
+$$
+\hat A_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})\hat V(S_{t+1})
+-
+\hat V(S_t).
+$$
+
+Here the critic enters the target. If $\hat V$ is wrong, the expected estimate need not equal the true advantage.
+
+> [!IMPORTANT]
+> “The critic is only a baseline” is true for subtracting a state-only estimate from an unbiased return. It is not generally true once the critic appears inside a bootstrapped target.
+
+### Actor-critic methods
+
+Actor-critic maintains:
+
+- an **actor** $\pi_\theta(a\mid s)$;
+- a **critic** $V_w(s)$ or $Q_w(s,a)$.
+
+For a state-value critic, define
+
+$$
+\delta_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})V_w(S_{t+1})
+-
+V_w(S_t).
+$$
+
+A one-step update is
+
+$$
+w
+\leftarrow
+w+\alpha_w\delta_t\nabla_wV_w(S_t),
+$$
+
+$$
+\theta
+\leftarrow
+\theta+
+\alpha_\theta\gamma^t\delta_t
+\nabla_\theta\log\pi_\theta(A_t\mid S_t).
+$$
+
+When $V_w=v_\pi$ exactly,
+
+$$
+\begin{aligned}
+\mathbb E[\delta_t\mid S_t=s,A_t=a]
+&=
+r(s,a)
++
+\gamma\sum_{s'}P(s'\mid s,a)v_\pi(s')
+-
+v_\pi(s)\\
+&=q_\pi(s,a)-v_\pi(s)\\
+&=A_\pi(s,a).
+\end{aligned}
+$$
+
+An approximate critic lowers variance and enables online updates, but can introduce bias.
+
+### Why actor-critic can be faster than REINFORCE
+
+- It updates before an episode ends.
+- It replaces a full random return with a shorter-horizon estimate.
+- It can reuse learned state structure through the critic.
+- It naturally supports continuing tasks.
+
+The cost is dependence on critic quality and the stability of joint actor-critic optimization.
+
+### Compatible function approximation
+
+In classical policy-gradient theory, a specially structured advantage approximator can preserve the exact natural-gradient direction. Let
+
+$$
+f_\theta(s,a)=\nabla_\theta\log\pi_\theta(a\mid s)
+$$
+
+and approximate
+
+$$
+A_\pi(s,a)\approx w^\top f_\theta(s,a).
+$$
+
+Under the compatibility and least-squares conditions, $w$ estimates a Fisher-preconditioned gradient. This result motivates natural actor-critic methods, but generic neural critics do not automatically satisfy the compatibility conditions.
 
 ---
 
 ## 10. Advanced Policy Optimization
 
-### Generalized Advantage Estimation (GAE)
+### Generalized Advantage Estimation
 
-GAE (Schulman, 2016) provides a smooth interpolation between bias and variance for advantage estimates, analogous to TD(λ) for value estimation.
+#### Intuition first: choose how far credit should travel
 
-Define the k-step advantage estimate:
+One-step TD has low variance but relies heavily on the critic. Monte Carlo uses actual rewards to the end of the episode but has higher variance. Generalized Advantage Estimation, or GAE, interpolates between them.
+
+Define the masked TD residual
+
+$$
+\delta_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})V(S_{t+1})
+-
+V(S_t).
+$$
+
+The $k$-step advantage estimate can be written as
 
-$$\hat{A}_t^{(1)} = \delta_t = R_{t+1} + \gamma(1-d_{t+1})V(S_{t+1}) - V(S_t)$$
-$$\hat{A}_t^{(2)} = \delta_t + \gamma \delta_{t+1}$$
-$$\hat{A}_t^{(k)} = \sum_{l=0}^{k-1} \gamma^l \delta_{t+l}$$
+$$
+\hat A_t^{(k)}
+=
+\sum_{l=0}^{k-1}\gamma^l\delta_{t+l}.
+$$
 
-GAE averages these with exponential weights:
+For example,
 
-$$\boxed{\hat{A}_t^{GAE(\gamma, \lambda)} = \sum_{l=0}^{\infty} (\gamma \lambda)^l \delta_{t+l}}$$
+$$
+\hat A_t^{(1)}=\delta_t,
+$$
 
-- $\lambda = 0$: $\hat{A}_t = \delta_t$ (low variance, high bias — only one-step)
-- $\lambda = 1$: on a complete, correctly terminated episode, $\hat{A}_t = G_t - V(S_t)$ (higher variance and no bootstrap bias; truncation can reintroduce bias)
-- $\lambda \approx 0.95$: good practical tradeoff
+and
 
-![GAE bias-variance tradeoff: λ controls the geometric decay of weights on future TD errors, smoothly interpolating between low-variance TD (λ=0) and unbiased Monte Carlo (λ=1).](figures/04_gae_lambda.png)
+$$
+\hat A_t^{(2)}=\delta_t+\gamma\delta_{t+1}.
+$$
+
+GAE forms an exponentially weighted average of these horizons:
+
+$$
+\boxed{
+\hat A_t^{\operatorname{GAE}(\gamma,\lambda)}
+=
+\sum_{l=0}^{T-t-1}
+(\gamma\lambda)^l\delta_{t+l}.
+}
+$$
+
+The backward recursion is
+
+$$
+\hat A_t
+=
+\delta_t
++
+\gamma\lambda(1-d_{t+1})\hat A_{t+1}.
+$$
+
+### Deriving GAE from $\lambda$-weighted returns
+
+Let $G_t^{(k)}$ denote the $k$-step bootstrapped return. Define
+
+$$
+G_t^\lambda
+=
+(1-\lambda)
+\sum_{k=1}^{T-t-1}
+\lambda^{k-1}G_t^{(k)}
++
+\lambda^{T-t-1}G_t^{(T-t)}.
+$$
+
+Then
+
+$$
+G_t^\lambda-V(S_t)
+=
+\sum_{l=0}^{T-t-1}(\gamma\lambda)^l\delta_{t+l}.
+$$
 
-### Trust Region Policy Optimization (TRPO)
+Thus GAE is the advantage form of the $\lambda$-return.
+
+### Interpreting $\lambda$
+
+| $\lambda$ | Main source of signal | Typical statistical effect |
+|---:|---|---|
+| $0$ | one-step TD residual | lower variance, greater critic dependence |
+| between $0$ and $1$ | mixture of horizons | tunable compromise |
+| $1$ | full return minus baseline on complete episodes | less bootstrap bias, higher sampling variance |
+
+A rough effective trace horizon is
+
+$$
+H_{\text{GAE}}
+\approx
+\frac{1}{1-\gamma\lambda}.
+$$
+
+For $\gamma=0.99$ and $\lambda=0.95$,
+
+$$
+H_{\text{GAE}}
+\approx
+\frac{1}{1-0.9405}
+\approx16.8.
+$$
+
+This does not mean all influence stops after 17 steps; it summarizes the geometric decay scale.
+
+### GAE implementation cautions
+
+- Tune $\lambda$ with rollout length and $\gamma$.
+- Preserve bootstrapping at time-limit truncations.
+- Inspect raw advantages before normalizing them.
+- Reusing one rollout for many policy epochs makes its advantages stale relative to the new policy.
+- An inaccurate critic can bias low-$\lambda$ estimates substantially.
+
+### Information geometry and natural gradients
 
-**Problem with vanilla policy gradients:** Too-large updates can destroy the policy. Performance collapses and is hard to recover from.
+#### Why Euclidean parameter distance is misleading
 
-**Idea:** Constrain each update to keep the new policy "close" to the old one, measured by KL divergence.
+Two small parameter changes can have very different effects on the policy distribution. Neural-network parameters are not a behaviorally uniform coordinate system.
 
-Maximize the surrogate objective:
+The local KL divergence provides a policy-space metric. For a small step $\Delta\theta$,
 
-$$L(\boldsymbol{\theta}) = \mathbb{E}_t \left[ \frac{\pi(A_t|S_t; \boldsymbol{\theta})}{\pi(A_t|S_t; \boldsymbol{\theta}_{old})} \hat{A}_t \right]$$
+$$
+\mathbb E_s
+\left[
+D_{\mathrm{KL}}
+\left(
+\pi_\theta(\cdot\mid s)
+\,\|\,
+\pi_{\theta+\Delta\theta}(\cdot\mid s)
+\right)
+\right]
+\approx
+\frac12\Delta\theta^\top F\Delta\theta,
+$$
 
-Subject to:
+where $F$ is the Fisher information matrix:
+
+$$
+F
+=
+\mathbb E_{s,a}
+\left[
+\nabla_\theta\log\pi_\theta(a\mid s)
+\nabla_\theta\log\pi_\theta(a\mid s)^\top
+\right].
+$$
 
-$$\mathbb{E}_t \left[ D_{KL}\left( \pi(\cdot|S_t; \boldsymbol{\theta}_{old}) \| \pi(\cdot|S_t; \boldsymbol{\theta}) \right) \right] \leq \delta$$
+### Deriving the natural-gradient direction
 
-**Theoretical motivation:** TRPO begins from a policy-improvement bound involving the exact advantage and a worst-case statewise divergence. The practical method replaces inaccessible quantities with sampled advantages, an average-KL approximation, conjugate gradient, and line search. The implementation therefore inherits motivation—not an unconditional monotonic-improvement guarantee.
+Locally approximate improvement by
 
-$$J(\pi_{new}) \geq L_{\pi_{old}}(\pi_{new}) - \frac{4 \epsilon \gamma}{(1-\gamma)^2} \max_s D_{KL}(\pi_{old} \| \pi_{new})$$
+$$
+J(\theta+\Delta\theta)
+\approx
+J(\theta)+g^\top\Delta\theta,
+\qquad
+g=\nabla_\theta J(\theta).
+$$
+
+Choose the best linearized improvement inside a local KL ball:
+
+$$
+\max_{\Delta\theta}
+\quad
+g^\top\Delta\theta
+$$
+
+subject to
+
+$$
+\frac12\Delta\theta^\top F\Delta\theta\leq\delta.
+$$
+
+The Lagrangian is
 
-where $\epsilon = \max_{s,a} |A_{\pi_{old}}(s,a)|$.
+$$
+\mathcal L(\Delta\theta,\eta)
+=
+g^\top\Delta\theta
+-
+\eta\left(
+\frac12\Delta\theta^\top F\Delta\theta-\delta
+\right).
+$$
 
-**Implementation:** Uses conjugate gradient + line search to approximately solve the constrained optimization. The constraint defines a "trust region" in policy space.
+Setting the derivative with respect to $\Delta\theta$ to zero gives
 
-Natural gradient direction: $\mathbf{F}^{-1} \nabla_\theta J$ where $\mathbf{F}$ is the Fisher information matrix. TRPO approximates this without explicitly forming $\mathbf{F}$.
+$$
+g-\eta F\Delta\theta=0,
+$$
 
-### Proximal Policy Optimization (PPO)
+so
 
-PPO (Schulman, 2017) achieves similar performance to TRPO with much simpler implementation.
+$$
+\Delta\theta
+\propto
+F^{-1}g.
+$$
+
+The direction
+
+$$
+\boxed{
+\widetilde\nabla_\theta J
+=F^{-1}\nabla_\theta J
+}
+$$
 
-Let $r_t(\boldsymbol{\theta}) = \frac{\pi(A_t|S_t; \boldsymbol{\theta})}{\pi(A_t|S_t; \boldsymbol{\theta}_{old})}$ (probability ratio).
+is the **natural gradient**.
 
-**PPO-Clip objective:**
+### Trust Region Policy Optimization
 
-$$\boxed{L^{CLIP}(\boldsymbol{\theta}) = \mathbb{E}_t \left[ \min\left( r_t(\boldsymbol{\theta}) \hat{A}_t, \; \text{clip}(r_t(\boldsymbol{\theta}), 1-\epsilon, 1+\epsilon) \hat{A}_t \right) \right]}$$
+#### Intuition first: do not outrun the evidence
 
-Typical $\epsilon = 0.2$.
+A policy-gradient estimate is justified by data from the old policy. If the new policy moves too far, the sampled advantages may no longer describe what the new policy will experience.
 
-![PPO clipped surrogate: for a positive estimated advantage the sampled objective becomes flat above $1+\epsilon$, and for a negative estimated advantage it becomes flat below $1-\epsilon$. This removes local incentive beyond the threshold; it does not constrain the global KL or all action probabilities.](figures/04_ppo_clip.png)
+TRPO maximizes an importance-weighted surrogate while constraining policy change.
 
-How it works:
-- If $\hat{A}_t > 0$ (good action): we want to increase $r_t$, but clip prevents it from going above $1+\epsilon$
-- If $\hat{A}_t < 0$ (bad action): we want to decrease $r_t$, but clip prevents it from going below $1-\epsilon$
+Let
 
-This reduces the incentive to change the probability of sampled actions beyond the clipping range. It does **not** prevent a large global policy change: unsampled actions, shared network parameters, repeated epochs, and state-distribution shift can still produce a large KL. Monitor KL and ratio tails explicitly.
+$$
+r_t(\theta)
+=
+\frac{\pi_\theta(A_t\mid S_t)}
+{\pi_{\theta_{\text{old}}}(A_t\mid S_t)}.
+$$
 
-**PPO-Penalty (alternative):**
+The practical surrogate is
 
-$$L^{KPEN}(\boldsymbol{\theta}) = \mathbb{E}_t \left[ r_t(\boldsymbol{\theta}) \hat{A}_t - \beta \, D_{KL}(\pi_{old} \| \pi_\theta) \right]$$
+$$
+L_{\theta_{\text{old}}}(\theta)
+=
+\mathbb E_t
+\left[
+ r_t(\theta)\hat A_t
+\right].
+$$
 
-Adaptively adjust β: increase if KL too large, decrease if too small.
+TRPO approximately solves
 
-**Practical PPO implementation:**
+$$
+\max_\theta
+\quad
+L_{\theta_{\text{old}}}(\theta)
+$$
 
-Combined loss:
+subject to
 
-$$L = L^{CLIP} - c_1 L^{VF} + c_2 S[\pi_\theta]$$
+$$
+\mathbb E_t
+\left[
+D_{\mathrm{KL}}
+\left(
+\pi_{\theta_{\text{old}}}(\cdot\mid S_t)
+\,\|\,
+\pi_\theta(\cdot\mid S_t)
+\right)
+\right]
+\leq\delta.
+$$
 
-- $L^{VF} = (V_\theta(s) - V_{target})^2$: value function loss
-- $S[\pi_\theta] = -\sum_a \pi(a|s) \ln \pi(a|s)$: entropy bonus (encourages exploration)
-- Typical: $c_1 = 0.5$, $c_2 = 0.01$
+### Theory boundary for TRPO
 
-PPO became a widely used baseline in robotics, games, and early RLHF systems because it is comparatively simple and performs well across many settings. Its popularity is an empirical fact, not a guarantee that it is best for a new task.
+The monotonic-improvement motivation begins with a bound involving:
 
-### Natural Policy Gradients
+- exact advantages under the old policy;
+- a surrogate evaluated over the old state distribution;
+- a worst-case policy divergence over states.
 
-Standard gradient descent ignores the geometry of the parameter space. A small change in θ might cause a huge change in policy behavior (or vice versa).
+Practical TRPO replaces these with sampled advantages, sampled states, an average-KL approximation, conjugate-gradient solves, and line search. It inherits a strong design rationale, not an unconditional guarantee for arbitrary neural implementations.
 
-The **natural gradient** accounts for the information geometry of the policy distribution:
+### How TRPO is implemented
 
-$$\tilde{\nabla}_\theta J = \mathbf{F}^{-1} \nabla_\theta J$$
+1. Estimate the policy gradient $g$ from rollout data.
+2. Compute Fisher-vector products without forming $F$ explicitly.
+3. Use conjugate gradient to approximate $F^{-1}g$.
+4. Scale the step to satisfy the quadratic KL constraint.
+5. Backtrack with line search until the sampled surrogate improves and the sampled KL is acceptable.
 
-where $\mathbf{F}$ is the Fisher Information Matrix:
+This is more complex than ordinary first-order optimization, motivating PPO.
 
-$$F_{ij} = \mathbb{E}_\pi\left[ \frac{\partial \ln \pi(a|s;\boldsymbol{\theta})}{\partial \theta_i} \frac{\partial \ln \pi(a|s;\boldsymbol{\theta})}{\partial \theta_j} \right]$$
+### Proximal Policy Optimization
 
-The Fisher matrix defines a Riemannian metric on the space of policies. The natural gradient is the steepest ascent direction in this curved space — it answers "what direction in θ-space changes the *distribution* most efficiently?"
+PPO uses the same probability ratio but replaces the explicit constrained solve with a clipped surrogate.
 
-Connection to TRPO: the trust region constraint $D_{KL} \leq \delta$ is locally equivalent to a natural gradient step with appropriate step size.
+The PPO-Clip objective is
 
-### Deterministic Policy Gradient (DPG) / DDPG
+$$
+\boxed{
+L^{\operatorname{CLIP}}(\theta)
+=
+\mathbb E_t
+\left[
+\min\left(
+ r_t(\theta)\hat A_t,
+ \operatorname{clip}\left(r_t(\theta),1-\epsilon,1+\epsilon\right)\hat A_t
+\right)
+\right].
+}
+$$
 
-For continuous actions, we can use a **deterministic** policy $\mu(s; \boldsymbol{\theta})$ (outputs one action, not a distribution).
+### Reading the clipped objective correctly
 
-**Deterministic Policy Gradient Theorem (Silver et al., 2014):**
+#### Positive advantage
 
-$$\nabla_\theta J = \mathbb{E}_{s \sim d_\mu} \left[ \nabla_\theta \mu(s; \boldsymbol{\theta}) \, \nabla_a Q(s, a; \mathbf{w})\big|_{a=\mu(s)} \right]$$
+When $\hat A_t>0$, increasing the sampled action probability is favorable. The objective stops increasing once
 
-No integral over actions — just the chain rule through the Q-network. Much lower variance than stochastic policy gradients in high-dimensional action spaces.
+$$
+r_t>1+\epsilon.
+$$
 
-**DDPG (Deep Deterministic Policy Gradient):**
-- Actor: deterministic policy $\mu(s; \boldsymbol{\theta})$
-- Critic: Q-function $Q(s, a; \mathbf{w})$
-- Uses experience replay and target networks (like DQN)
-- Exploration: add noise to actions (Ornstein-Uhlenbeck process or Gaussian)
+#### Negative advantage
 
-Actor loss: $-\mathbb{E}[Q(s, \mu(s; \boldsymbol{\theta}); \mathbf{w})]$ (maximize Q by adjusting μ)
+When $\hat A_t<0$, decreasing the sampled action probability is favorable. The objective stops improving once
 
-Critic loss: $\mathbb{E}[(Q(s,a;\mathbf{w}) - (r + \gamma(1-d) Q(s', \mu(s';\boldsymbol{\theta}^-); \mathbf{w}^-)))^2]$
+$$
+r_t<1-\epsilon.
+$$
 
-### Twin Delayed DDPG (TD3)
+Clipping removes local incentive to push the sampled ratio farther in the favorable direction. It does not project the new policy into a hard ratio interval.
 
-Three tricks to address DDPG's overestimation and instability:
+### What PPO clipping does not guarantee
 
-1. **Twin critics:** Maintain two Q-networks, use the minimum for targets:
-$$y = r + \gamma(1-d) \min_{i=1,2} Q(s', \mu(s'; \boldsymbol{\theta}^-); \mathbf{w}_i^-)$$
+PPO clipping does not ensure:
 
-2. **Delayed policy updates:** Update actor less frequently than critics (every $d$ steps). Gives critics time to converge before the actor chases a moving target.
+- a small global KL divergence;
+- bounded changes to unsampled actions;
+- bounded policy change at unseen states;
+- unbiased advantage estimates;
+- monotonic improvement;
+- immunity to repeated-epoch overfitting;
+- protection from reward misspecification.
 
-3. **Target policy smoothing:** Add noise to target actions:
-$$a' = \mu(s'; \boldsymbol{\theta}^-) + \text{clip}(\epsilon, -c, c), \quad \epsilon \sim \mathcal{N}(0, \sigma)$$
-This regularizes the value estimate by smoothing over similar actions.
+Shared neural parameters can change many probabilities even when the sampled term is flat. Multiple minibatch epochs can also accumulate a large policy change.
 
-### Soft Actor-Critic (SAC)
+> [!IMPORTANT]
+> PPO is best understood as a monitored training protocol, not merely one equation.
 
-SAC adds an entropy term to the objective — the agent maximizes reward AND policy entropy:
+### PPO-Penalty
 
-$$J(\pi) = \sum_t \mathbb{E}\left[ r(S_t, A_t) + \alpha \mathcal{H}(\pi(\cdot | S_t)) \right]$$
+An alternative objective directly penalizes KL drift:
 
-where $\alpha$ is the temperature. For discrete actions, $\mathcal H(\pi)=-\sum_a\pi(a|s)\log\pi(a|s)$; for continuous actions SAC uses differential entropy, $-\mathbb E_{a\sim\pi}[\log\pi(a|s)]$.
+$$
+L^{\operatorname{KPEN}}(\theta)
+=
+\mathbb E_t
+\left[
+ r_t(\theta)\hat A_t
+-
+\beta
+D_{\mathrm{KL}}
+\left(
+\pi_{\theta_{\text{old}}}(\cdot\mid S_t)
+\,\|\,
+\pi_\theta(\cdot\mid S_t)
+\right)
+\right].
+$$
 
-**Soft Bellman equation:**
+A controller can increase $\beta$ when KL is too large and decrease it when KL is too small.
 
-$$Q^*(s,a) = r(s,a) + \gamma \mathbb{E}_{s'}\left[ V^*(s') \right]$$
-$$V^*(s) = \mathbb{E}_{a \sim \pi^*}\left[ Q^*(s,a) - \alpha \ln \pi^*(a|s) \right]$$
+### The full PPO loss
 
-**Optimal policy (soft, for an unrestricted policy class and a normalizable density):**
+Implementations often maximize
 
-$$\pi^*(a|s) = \frac{\exp(Q^*(s,a) / \alpha)}{Z(s)}$$
+$$
+L^{\operatorname{CLIP}}
+-c_vL^V
++c_H\mathcal H(\pi_\theta),
+$$
 
-The policy is Boltzmann-rational: higher-Q actions are more probable, but the agent still maintains randomness proportional to α.
+where
 
-**Why entropy maximization?**
-- Explores more thoroughly (avoids premature convergence)
-- More robust (doesn't commit to a single narrow strategy)
-- Learns multiple ways to solve the task
-- Better transfer and adaptation
+$$
+L^V
+=
+\frac12\left(V_\phi(S_t)-\hat V_t^{\text{target}}\right)^2
+$$
 
-**Automatic temperature tuning:** α is adjusted to maintain a target entropy $\bar{\mathcal{H}}$:
+and
 
-$$\alpha^* = \arg\min_\alpha \mathbb{E}_{a \sim \pi^*}[-\alpha \ln \pi^*(a|s) - \alpha \bar{\mathcal{H}}]$$
+$$
+\mathcal H(\pi_\theta(\cdot\mid s))
+=
+-\mathbb E_{A\sim\pi_\theta}[\log\pi_\theta(A\mid s)].
+$$
 
-SAC is a strong and widely used off-policy baseline for continuous control. Its sample efficiency and stability still depend on implementation, task, reward scale, and hyperparameter choices.
+If the code minimizes a loss, the signs are reversed.
+
+Optional implementation choices include:
+
+- value-function clipping;
+- advantage normalization;
+- reward or return normalization;
+- shared versus separate actor and critic networks;
+- target-KL early stopping;
+- gradient clipping;
+- entropy schedules.
+
+These are part of the empirical method and should be reported.
+
+### PPO as a monitored protocol
+
+```text
+for each policy update:
+    collect fresh rollouts with pi_old
+    compute returns and GAE advantages
+    log raw return, value error, and advantage distributions
+
+    optionally normalize advantages for optimization
+
+    for epoch in 1, ..., K:
+        shuffle rollout sequences or transitions as appropriate
+
+        for minibatch in rollout batch:
+            compute sampled ratios pi_theta / pi_old
+            compute clipped policy surrogate
+            compute value loss and entropy bonus
+            take an optimizer step with gradient clipping
+
+        estimate KL(pi_old || pi_theta)
+        log ratio percentiles and clip fraction
+
+        if sampled KL exceeds the target:
+            stop reusing this rollout batch
+
+    evaluate on independent episodes
+```
+
+Useful diagnostics include:
+
+| Diagnostic | Interpretation |
+|---|---|
+| approximate KL | aggregate drift on sampled states |
+| ratio median, p95, p99 | tail behavior hidden by a mean |
+| clip fraction | fraction of samples with saturated surrogate |
+| policy entropy | exploration and support collapse |
+| action standard deviation | continuous-policy spread |
+| value-versus-return calibration | critic reliability |
+| advantage percentiles | outlier-driven updates |
+
+### A two-action clipping counterexample
+
+Suppose at one state the old policy is
+
+$$
+\pi_{\text{old}}=(0.999,0.001).
+$$
+
+A finite batch may contain only the common action. The new policy could become
+
+$$
+\pi_{\text{new}}=(0.99,0.01),
+$$
+
+increasing the rare action tenfold. If the rare action was not sampled, its change is absent from the sampled ratio terms, even though the full distribution changed materially relative to its old rare-event probability.
+
+This is why sampled clipping must be accompanied by distribution-level diagnostics.
+
+### Deterministic policy gradients
+
+#### Motivation
+
+A stochastic policy integrates over actions in the policy-gradient theorem. For high-dimensional continuous action spaces, a deterministic actor can instead output one action directly:
+
+$$
+a=\mu_\theta(s).
+$$
+
+For the discounted occupancy induced by $\mu_\theta$, the deterministic policy-gradient theorem has the form
+
+$$
+\boxed{
+\nabla_\theta J(\theta)
+=
+\mathbb E_{S\sim d^{\mu}}
+\left[
+\nabla_\theta\mu_\theta(S)
+\nabla_aQ^{\mu}(S,a)
+\big|_{a=\mu_\theta(S)}
+\right].
+}
+$$
+
+The chain rule differentiates through the critic with respect to the action.
+
+The theorem still requires a correct action-value gradient in the relevant state-action region. A learned critic can be wrong precisely where the actor tries to exploit it.
+
+### Deep Deterministic Policy Gradient
+
+DDPG combines:
+
+- deterministic actor $\mu_\theta(s)$;
+- critic $Q_\phi(s,a)$;
+- replay buffer;
+- slowly updated target networks;
+- external exploration noise.
+
+The critic target is
+
+$$
+y_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})
+Q_{\bar\phi}
+\left(
+S_{t+1},
+\mu_{\bar\theta}(S_{t+1})
+\right).
+$$
+
+The critic minimizes
+
+$$
+L_Q(\phi)
+=
+\mathbb E_{(s,a,r,s',d)\sim\mathcal D}
+\left[
+\frac12\left(Q_\phi(s,a)-y\right)^2
+\right].
+$$
+
+The actor maximizes predicted value:
+
+$$
+J_\mu(\theta)
+=
+\mathbb E_{s\sim\mathcal D}
+\left[
+Q_\phi(s,\mu_\theta(s))
+\right].
+$$
+
+Thus
+
+$$
+\nabla_\theta J_\mu
+=
+\mathbb E_s
+\left[
+\nabla_\theta\mu_\theta(s)
+\nabla_aQ_\phi(s,a)
+\big|_{a=\mu_\theta(s)}
+\right].
+$$
+
+### Why DDPG can be brittle
+
+- The actor is trained on critic extrapolations.
+- A single critic can overestimate narrow action regions.
+- Deterministic policies need an explicit exploration process.
+- Replay data can be stale relative to the current actor.
+- Small implementation changes can alter stability substantially.
+
+### Twin Delayed DDPG
+
+TD3 addresses three coupled failure modes.
+
+#### 1. Twin critics and clipped double Q
+
+Maintain $Q_{\phi_1}$ and $Q_{\phi_2}$ and use
+
+$$
+\min_{i=1,2}Q_{\bar\phi_i}
+$$
+
+in the target. This reduces attraction to critic-specific positive errors, while potentially introducing pessimism.
+
+#### 2. Target-policy smoothing
+
+Add clipped noise to the target action:
+
+$$
+\tilde a'
+=
+\mu_{\bar\theta}(s')
++
+\operatorname{clip}(\varepsilon,-c,c),
+\qquad
+\varepsilon\sim\mathcal N(0,\sigma^2I).
+$$
+
+The target is
+
+$$
+\boxed{
+y
+=
+r
++
+\gamma(1-d)
+\min_{i=1,2}
+Q_{\bar\phi_i}(s',\tilde a').
+}
+$$
+
+Smoothing discourages the actor from exploiting extremely narrow value spikes.
+
+#### 3. Delayed actor updates
+
+Update critics more frequently than the actor and target networks. The actor then responds to a somewhat better-fitted critic.
+
+### Soft Actor-Critic
+
+#### Intuition first: optimize reward while retaining alternatives
+
+SAC maximizes expected reward plus policy entropy:
+
+$$
+J(\pi)
+=
+\mathbb E_\pi
+\left[
+\sum_{t=0}^{\infty}
+\gamma^t
+\left(
+R_{t+1}
++
+\alpha\mathcal H(\pi(\cdot\mid S_t))
+\right)
+\right].
+$$
+
+The temperature $\alpha>0$ controls the reward-entropy tradeoff.
+
+Equivalent per-action notation is
+
+$$
+R_{t+1}-\alpha\log\pi(A_t\mid S_t).
+$$
+
+### Soft value functions
+
+For a policy $\pi$,
+
+$$
+Q^\pi(s,a)
+=
+r(s,a)
++
+\gamma\mathbb E_{s'\mid s,a}[V^\pi(s')],
+$$
+
+where
+
+$$
+V^\pi(s)
+=
+\mathbb E_{a\sim\pi(\cdot\mid s)}
+\left[
+Q^\pi(s,a)-\alpha\log\pi(a\mid s)
+\right].
+$$
+
+For an unrestricted policy class and a normalizable action density, the optimal soft policy satisfies
+
+$$
+\boxed{
+\pi^*(a\mid s)
+=
+\frac{\exp(Q^*(s,a)/\alpha)}
+{\int\exp(Q^*(s,a')/\alpha)\,da'}.
+}
+$$
+
+Thus $\alpha$ acts like a temperature:
+
+- small $\alpha$: concentrated near high-$Q$ actions;
+- large $\alpha$: more diffuse.
+
+### SAC critic target
+
+Modern SAC commonly uses two critics. Sample
+
+$$
+a'\sim\pi_\theta(\cdot\mid s')
+$$
+
+and define
+
+$$
+y
+=
+r
++
+\gamma(1-d)
+\left[
+\min_{i=1,2}Q_{\bar\phi_i}(s',a')
+-
+\alpha\log\pi_\theta(a'\mid s')
+\right].
+$$
+
+Each critic minimizes a squared Bellman error against this target.
+
+### SAC actor objective
+
+The actor minimizes
+
+$$
+\boxed{
+J_\pi(\theta)
+=
+\mathbb E_{s\sim\mathcal D,\,a\sim\pi_\theta}
+\left[
+\alpha\log\pi_\theta(a\mid s)
+-
+\min_{i=1,2}Q_{\phi_i}(s,a)
+\right].
+}
+$$
+
+With a reparameterized action
+
+$$
+a=f_\theta(\varepsilon;s),
+\qquad
+\varepsilon\sim\mathcal N(0,I),
+$$
+
+gradients flow through both the sampled action and its log density.
+
+### Automatic temperature tuning
+
+Choose a target entropy $\mathcal H_{\text{target}}$. One common temperature objective is
+
+$$
+J(\alpha)
+=
+\mathbb E_{a\sim\pi_\theta}
+\left[
+-\alpha
+\left(
+\log\pi_\theta(a\mid s)
++
+\mathcal H_{\text{target}}
+\right)
+\right].
+$$
+
+Optimizing $\log\alpha$ rather than $\alpha$ keeps the temperature positive.
+
+### Comparing major policy-optimization methods
+
+| Method | Policy | Data use | Main critic target | Main policy constraint or regularizer | Typical concern |
+|---|---|---|---|---|---|
+| REINFORCE | stochastic | on-policy | full return | none | high variance |
+| Actor-Critic | stochastic | usually on-policy | TD or $n$-step | optional entropy | critic bias |
+| TRPO | stochastic | on-policy batch | GAE/critic | approximate KL constraint | complex second-order solve |
+| PPO | stochastic | repeated on-policy batch | GAE/critic | clipped ratio, often KL monitoring | stale-batch overfitting |
+| DDPG | deterministic | replay, off-policy | one critic bootstrap | target networks | Q extrapolation and brittleness |
+| TD3 | deterministic | replay, off-policy | minimum of two critics | target smoothing, delayed actor | pessimism and support mismatch |
+| SAC | stochastic | replay, off-policy | entropy-regularized double critic | entropy temperature | critic/reward-scale sensitivity |
+
+### Choosing an algorithm
+
+A useful starting point is:
+
+- **small or pedagogical episodic problem:** REINFORCE or simple actor-critic;
+- **general on-policy baseline:** PPO with complete diagnostics;
+- **continuous control with expensive interactions:** SAC or TD3;
+- **when a hard update-size rationale matters:** TRPO or an explicitly KL-constrained method;
+- **when the policy must remain meaningfully stochastic:** stochastic actor-critic or SAC.
+
+No row is a universal winner. The environment, reward scale, data budget, action geometry, and implementation quality matter.
 
 ---
 
-## Knowledge check and exercises
+## Common misconceptions
 
-1. Derive the score-function identity $\nabla_\theta\pi=\pi\nabla_\theta\log\pi$.
-2. Explain why a state-only baseline preserves the expected gradient but a bootstrapped critic can bias it.
-3. Construct a two-action example in which every sampled PPO ratio is clipped but the policy KL is still large elsewhere.
-4. **Implementation:** train PPO on a small continuous-control task and log raw advantages, ratio percentiles, clip fraction, entropy, and KL after every epoch.
+### “Policy gradients do not need value functions”
 
-**Primary readings:** Williams (1992), “REINFORCE”; Sutton et al. (2000), “Policy Gradient Methods”; Schulman et al. (2015, 2016, 2017), TRPO, GAE, and PPO; Haarnoja et al. (2018), SAC.
+The theorem does not require a value function, but practical variance reduction often does.
+
+### “A baseline must be accurate to preserve unbiasedness”
+
+A state-only baseline can be inaccurate and still leave the expected Monte Carlo policy gradient unchanged.
+
+### “Every actor-critic update is an unbiased policy gradient”
+
+No. Approximate bootstrapped advantages can be biased.
+
+### “PPO constrains every probability ratio to $[1-\epsilon,1+\epsilon]$”
+
+No. It clips a sampled surrogate term. The optimized network can still move outside that interval.
+
+### “Natural gradient means multiplying by Adam's adaptive preconditioner”
+
+No. The natural gradient uses the Fisher geometry of the policy distribution.
+
+### “Entropy is only an exploration trick”
+
+Entropy also changes the optimization objective and preserves policy support.
+
+### “Two critics measure true uncertainty”
+
+Their disagreement can be useful, but shared data and architecture can create shared errors.
 
 ---
 
-*Next: Part V — Model-Based RL (learning the environment itself)*
+## Chapter summary
+
+1. The score-function identity converts derivatives of trajectory probabilities into sampleable policy gradients.
+2. Reward-to-go removes causally irrelevant past rewards.
+3. State-only baselines reduce variance without changing the expected Monte Carlo gradient.
+4. Bootstrapped critics trade variance reduction for possible bias.
+5. GAE controls how strongly the actor relies on short-horizon critic estimates versus longer sampled returns.
+6. Natural gradients measure step size in policy space through the Fisher matrix.
+7. TRPO approximately constrains KL drift; PPO clips a sampled surrogate and therefore needs explicit monitoring.
+8. DDPG, TD3, and SAC use critics to optimize continuous-action policies, making critic reliability and action support central concerns.
+
+---
+
+## Knowledge check
+
+1. Why does the derivative of the environment transition probability not appear in the score-function policy gradient?
+2. Under the start-state discounted objective, why does REINFORCE contain $\gamma^tG_t$ rather than only $G_t$?
+3. Prove that subtracting any state-only baseline preserves the expected policy gradient.
+4. Give an example in which an inaccurate baseline is harmless for bias but an inaccurate bootstrap target is not.
+5. Derive the backward recursion for GAE.
+6. Starting from a local KL constraint, derive the natural-gradient direction.
+7. Explain why PPO clipping does not imply a hard bound on full-policy KL.
+8. Identify the three separate stabilizers introduced by TD3.
+9. Derive the SAC actor objective from the Boltzmann policy-improvement target.
+
+## Exercises
+
+### 1. Exact gradient versus REINFORCE
+
+For a two-action softmax bandit with known reward means:
+
+1. derive $J(\theta)$ analytically;
+2. derive its exact gradient;
+3. estimate the gradient with REINFORCE;
+4. compare estimator variance with and without a learned baseline.
+
+### 2. GAE bias-variance study
+
+On a small episodic MDP:
+
+1. compute exact $v_\pi$ and $A_\pi$;
+2. corrupt the critic by a controlled amount;
+3. estimate advantages with $\lambda\in\{0,0.5,0.9,0.95,1\}$;
+4. report bias, variance, and mean-squared error separately.
+
+### 3. PPO diagnostic lab
+
+Train PPO on a small continuous-control task and log after every optimization epoch:
+
+- approximate KL;
+- ratio median, p95, and p99;
+- clip fraction;
+- raw and normalized advantage percentiles;
+- policy entropy and action standard deviation;
+- critic prediction versus empirical return.
+
+Repeat with different numbers of epochs per rollout batch. Explain any collapse in terms of estimator staleness rather than only final reward.
+
+### 4. Rare-action counterexample
+
+Construct a categorical policy in which:
+
+- every sampled action ratio lies inside the clipping interval;
+- one unsampled action changes probability by at least a factor of ten;
+- the full KL is materially different from what the sampled ratios suggest.
+
+### 5. TD3 versus SAC
+
+On the same continuous-control environment and interaction budget:
+
+1. match network sizes and replay settings;
+2. compare TD3 and SAC across independent seeds;
+3. plot critic disagreement, action spread, and return;
+4. explain whether differences arise from entropy, target construction, or optimization stability.
+
+## Primary readings
+
+- Williams (1992), **Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning**.
+- Sutton, McAllester, Singh, and Mansour (2000), **Policy Gradient Methods for Reinforcement Learning with Function Approximation**.
+- Silver et al. (2014), **Deterministic Policy Gradient Algorithms**.
+- Schulman et al. (2015), **Trust Region Policy Optimization**.
+- Schulman et al. (2016), **High-Dimensional Continuous Control Using Generalized Advantage Estimation**.
+- Schulman et al. (2017), **Proximal Policy Optimization Algorithms**.
+- Lillicrap et al. (2015), **Continuous Control with Deep Reinforcement Learning**.
+- Fujimoto, van Hoof, and Meger (2018), **Addressing Function Approximation Error in Actor-Critic Methods**.
+- Haarnoja et al. (2018), **Soft Actor-Critic** and **Soft Actor-Critic Algorithms and Applications**.
+
+---
+
+*Next: Part V — Model-Based Reinforcement Learning.*

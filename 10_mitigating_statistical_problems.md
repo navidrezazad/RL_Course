@@ -1,1097 +1,2005 @@
-# Part X: Mitigating Statistical Problems in RL
-
----
+# Part X — Mitigating Statistical Problems in Reinforcement Learning
 
 ## Learning objectives
 
-By the end of this chapter, you should be able to map a diagnosed statistical failure to candidate mitigations, state the bias or coverage cost of each mitigation, design budget-matched comparisons, and report uncertainty at the seed/task level.
+By the end of this chapter, you should be able to:
 
-**Prerequisites:** Part IX; this chapter assumes the failure modes there rather than redefining every one from scratch.
+- map a diagnosed failure to a family of mitigations;
+- state which bias, variance, coverage, or compute cost each mitigation introduces;
+- derive Double-Q, doubly robust, Retrace, V-trace, and trust-region mechanisms;
+- design monitored PPO and replay protocols rather than relying on one loss equation;
+- choose an off-policy evaluation method based on support, model quality, and horizon;
+- construct budget-matched, paired comparisons with seed- and task-level uncertainty;
+- design held-out evaluations that detect reward or verifier exploitation;
+- pre-register a diagnostic hypothesis and a falsifying ablation.
 
-## Overview
+### Prerequisite
 
-Part IX diagnosed the statistical corner cases:
+Part IX. This chapter assumes the failure modes have already been diagnosed.
 
-- RL samples are correlated.
-- The policy changes the future data distribution.
-- Bootstrapped critics can turn prediction error into policy error.
-- Off-policy ratios can explode.
-- PPO clipping is useful but not a safety proof.
-- Evaluation with too few seeds can create false conclusions.
-- Proxy rewards can be optimized past their validity.
+---
 
-This chapter is about mitigation.
+## Overview: every mitigation moves error
 
-The central pattern is:
+A mitigation rarely removes a problem without creating another.
 
-$$\text{safer RL update} = \text{variance control} + \text{distribution-shift control} + \text{critic-error control} + \text{honest evaluation}$$
+| Intervention | Primary benefit | New cost or risk |
+|---|---|---|
+| bootstrapping | lower return variance | critic bias |
+| longer returns | less bootstrap bias | higher sampling variance |
+| target network | slower target drift | stale target |
+| double critic | lower optimistic selection bias | pessimism and extra compute |
+| importance sampling | off-policy correction | high variance |
+| ratio clipping | variance control | bias |
+| behavior constraint | support preservation | limits improvement |
+| entropy bonus | maintains exploration | slower concentration |
+| KL penalty | limits policy drift | can block useful change |
+| more PPO epochs | better batch fitting | stale-batch overfit |
+| advantage normalization | stable scale | batch-relative distortion |
+| reward ensemble | reduces idiosyncratic error | shared blind spots and compute |
+| robust aggregate metric | less outlier sensitivity | may hide tail behavior unless also reported |
 
-No method removes all statistical problems. Every mitigation moves error around:
-
-| Mitigation | Helps with | Costs / risks |
-|------------|------------|---------------|
-| Bootstrapping | Lower variance | Critic bias |
-| Importance sampling | Off-policy correction | Huge variance |
-| Ratio clipping | Lower variance | Biased estimator |
-| Entropy bonus | Support preservation | Slower exploitation |
-| KL penalty | Policy drift control | Can block useful improvement |
-| Offline pessimism | Extrapolation control | Over-conservatism |
-| More PPO epochs | Better data reuse | Stale-batch overfitting |
-| Advantage normalization | Stable gradient scale | Batch-relative distortion |
-
-The practical goal is not to make RL perfectly unbiased. It is to keep bias, variance, support mismatch, and evaluation uncertainty small enough that the update is trustworthy.
+The goal is not a perfectly unbiased RL system. The goal is a system whose remaining errors are measured, bounded enough for the decision, and exposed by diagnostics.
 
 ---
 
 ## 42. A Mitigation Taxonomy
 
-### Plain English
+### Four intervention layers
 
-A good RL training system is not just an algorithm. It is a statistical protocol.
+A useful taxonomy separates four layers.
 
-For example, PPO is often described by one objective:
+#### 1. Data collection
 
-$$L^{CLIP}(\theta) = \mathbb{E}_t\left[\min\left(r_t(\theta)\hat{A}_t,\text{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat{A}_t\right)\right]$$
+Improve what evidence enters training:
 
-But practical PPO also depends on:
+- more independent actors;
+- broader reset distribution;
+- directed exploration;
+- fresh on-policy samples;
+- balanced tasks and prompts;
+- active acquisition near uncertainty.
 
-- Rollout length
-- Number of environments
-- Advantage estimator
-- Advantage normalization
-- Value-function training
-- Learning rate
-- PPO epochs per batch
-- Minibatch size
-- Entropy coefficient
-- KL monitoring
-- Gradient clipping
-- Evaluation protocol
+#### 2. Estimation
 
-The loss alone is not the method. The surrounding statistical safeguards are part of the method.
+Improve how values, advantages, or policy performance are estimated:
 
-### Problem-to-Mitigation Map
+- baselines and control variates;
+- multi-step returns;
+- Double Q;
+- critic ensembles;
+- doubly robust OPE;
+- density-ratio methods.
 
-| Statistical problem | Main mitigation families | Key papers |
-|---------------------|--------------------------|------------|
-| Finite-sample noise and correlation | More independent actors, trajectory-level statistics, robust aggregate metrics | A3C ([arXiv:1602.01783](https://arxiv.org/abs/1602.01783)), IMPALA ([arXiv:1802.01561](https://arxiv.org/abs/1802.01561)), Statistical Precipice ([arXiv:2108.13264](https://arxiv.org/abs/2108.13264)) |
-| Sparse rewards / rare events | Hindsight relabeling, curiosity, bootstrapped exploration | HER ([arXiv:1707.01495](https://arxiv.org/abs/1707.01495)), Curiosity ([arXiv:1705.05363](https://arxiv.org/abs/1705.05363)), Bootstrapped DQN ([arXiv:1602.04621](https://arxiv.org/abs/1602.04621)) |
-| Bootstrapping bias | Double estimators, target networks, ensembles, pessimistic critics | Double DQN ([arXiv:1509.06461](https://arxiv.org/abs/1509.06461)), TD3 ([arXiv:1802.09477](https://arxiv.org/abs/1802.09477)), REDQ ([arXiv:2101.05982](https://arxiv.org/abs/2101.05982)) |
-| Off-policy evaluation variance | Per-decision IS, weighted IS, doubly robust OPE, FQE, DICE | DR OPE ([arXiv:1511.03722](https://arxiv.org/abs/1511.03722)), MAGIC ([arXiv:1604.00923](https://arxiv.org/abs/1604.00923)), DualDICE ([arXiv:1906.04733](https://arxiv.org/abs/1906.04733)) |
-| Support mismatch / offline extrapolation | Behavior constraints, pessimism, conservative Q-values | BCQ ([arXiv:1812.02900](https://arxiv.org/abs/1812.02900)), BEAR ([arXiv:1906.00949](https://arxiv.org/abs/1906.00949)), CQL ([arXiv:2006.04779](https://arxiv.org/abs/2006.04779)), IQL ([arXiv:2110.06169](https://arxiv.org/abs/2110.06169)) |
-| Policy-gradient variance | Baselines, control variates, Q-Prop, SVRPG, advantage normalization | GAE ([arXiv:1506.02438](https://arxiv.org/abs/1506.02438)), Q-Prop ([arXiv:1611.02247](https://arxiv.org/abs/1611.02247)), SVRPG ([arXiv:1806.05618](https://arxiv.org/abs/1806.05618)) |
-| Policy drift | Trust regions, KL penalties, entropy regularization | TRPO ([arXiv:1502.05477](https://arxiv.org/abs/1502.05477)), PPO ([arXiv:1707.06347](https://arxiv.org/abs/1707.06347)), SAC ([arXiv:1801.01290](https://arxiv.org/abs/1801.01290)) |
-| Replay staleness | Target networks, replay age control, off-policy corrections | DQN ([arXiv:1312.5602](https://arxiv.org/abs/1312.5602)), PER ([arXiv:1511.05952](https://arxiv.org/abs/1511.05952)), ACER ([arXiv:1611.01224](https://arxiv.org/abs/1611.01224)), IMPALA ([arXiv:1802.01561](https://arxiv.org/abs/1802.01561)) |
-| Seed sensitivity | Multiple seeds, bootstrap CIs, IQM, performance profiles | Deep RL That Matters ([arXiv:1709.06560](https://arxiv.org/abs/1709.06560)), How Many Seeds? ([arXiv:1806.08295](https://arxiv.org/abs/1806.08295)), Statistical Precipice ([arXiv:2108.13264](https://arxiv.org/abs/2108.13264)) |
-| Reward hacking / Goodharting | KL constraints, reward-model ensembles, pessimism, hold-out eval | Concrete Problems ([arXiv:1606.06565](https://arxiv.org/abs/1606.06565)), Reward Overoptimization ([arXiv:2210.10760](https://arxiv.org/abs/2210.10760)), RM Ensembles ([arXiv:2312.09244](https://arxiv.org/abs/2312.09244)) |
-| PPO-specific instability | KL early stopping, fewer epochs, value clipping, implementation audits | Implementation Matters ([arXiv:2005.12729](https://arxiv.org/abs/2005.12729)), What Matters in On-Policy RL? ([arXiv:2006.05990](https://arxiv.org/abs/2006.05990)), Truly PPO ([arXiv:1903.07940](https://arxiv.org/abs/1903.07940)) |
+#### 3. Optimization and policy drift
 
-### Theory vs. Heuristic
+Control how aggressively estimates are converted into policy changes:
 
-Some tools have clean theoretical justification:
+- trust regions;
+- KL penalties;
+- PPO clipping and early stopping;
+- entropy regularization;
+- gradient clipping;
+- behavior constraints and pessimism.
 
-- State-only policy-gradient baselines preserve unbiasedness.
-- TRPO has approximate monotonic-improvement motivation under KL constraints.
-- Doubly robust OPE is justified under support/model assumptions.
-- Retrace and V-trace have truncated off-policy correction analyses.
-- Conservative offline RL has explicit coverage/pessimism arguments.
+#### 4. Evaluation
 
-Other tools are mostly empirical stabilizers:
+Determine whether the complete loop actually improved:
 
-- PPO clipping
-- Advantage normalization
-- Reward normalization
-- Value clipping
-- Entropy schedules
-- Target-network update schedules
-- Replay-buffer sizing
-- PPO/RLHF implementation details
+- independent seeds;
+- held-out tasks;
+- robust aggregate metrics;
+- paired comparisons;
+- hidden objective checks;
+- reward-hacking audits.
 
-These empirical stabilizers are often essential. They are just not complete statistical guarantees.
+### The four-question mitigation protocol
+
+For every intervention, write:
+
+1. **Diagnosis:** Which failure is being addressed?
+2. **Mechanism:** Why should this intervention affect that failure?
+3. **Cost:** What error or resource cost does it introduce?
+4. **Falsification:** What observation would show that the mechanism is not working?
+
+Example:
+
+| Item | PPO target-KL early stopping |
+|---|---|
+| Diagnosis | repeated epochs move policy too far from rollout collector |
+| Mechanism | stop batch reuse when sampled KL exceeds a threshold |
+| Cost | less optimization per rollout and possible underfitting |
+| Falsification | collapse persists with low per-epoch KL and unchanged ratio tails |
+
+### Problem-to-mitigation map
+
+| Diagnosed problem | Candidate mitigations | Diagnostic that must improve |
+|---|---|---|
+| temporal correlation | independent actors, diverse resets, trajectory-level aggregation | autocorrelation, state diversity, seed variance |
+| rare success | curriculum, HER, structured exploration, more rollouts | success count and coverage |
+| critic overestimation | Double Q, twin critics, ensembles, pessimism | value-versus-return bias |
+| critic underestimation | longer returns, less pessimism, better coverage | rare-success value error |
+| OPE weight collapse | closer behavior policy, per-decision IS, DR, FQE | ESS and interval width |
+| offline support mismatch | behavior constraints, CQL, IQL, uncertainty penalty | target-action support |
+| policy-gradient variance | baselines, GAE tuning, control variates, larger independent batches | gradient variance |
+| PPO drift | fewer epochs, lower LR, KL stop, larger rollout diversity | KL, ratio tails, clip fraction |
+| replay staleness | age limits, policy metadata, off-policy corrections | performance by replay age |
+| seed sensitivity | more runs, robust metrics, paired design | interval width and run reliability |
+| reward hacking | held-out objective, ensembles, pessimism, KL limits | proxy-versus-true quality gap |
+
+### Theory, approximation, and heuristic
+
+Label interventions honestly.
+
+#### Clean theoretical identities
+
+- state-only policy-gradient baselines preserve expectation;
+- importance sampling is unbiased under support and integrability;
+- Bellman operators are contractions in finite discounted tabular settings;
+- potential-based shaping preserves optimal policies under its assumptions.
+
+#### Theory-motivated approximations
+
+- TRPO's sampled average-KL implementation;
+- Double DQN with neural target networks;
+- doubly robust estimators with learned models;
+- pessimistic offline RL with approximate function classes.
+
+#### Primarily empirical stabilizers
+
+- advantage standardization;
+- value clipping;
+- reward normalization;
+- PPO epoch counts;
+- target-network schedules;
+- entropy schedules;
+- replay-buffer size.
+
+Empirical does not mean unimportant. It means the behavior should be validated rather than presented as a universal guarantee.
 
 ---
 
 ## 43. Finite-Sample Noise and Correlated Trajectories
 
-### Plain English
+### Increase independent information, not only raw transitions
 
-If rollout timesteps are strongly correlated, collecting more consecutive timesteps may not buy as much information as expected.
+The most direct mitigation for correlation is more independent rollout sources:
 
-The effective sample size approximation from Part IX was:
+- independently seeded environments;
+- diverse initial states;
+- distinct task instances;
+- separate opponent snapshots;
+- independent training runs;
+- independent evaluation episodes.
 
-$$n_{\text{eff}} = \frac{n}{1 + 2\sum_{k=1}^{\infty}\rho_k}$$
+Parallelism improves evidence only when the parallel streams differ meaningfully.
 
-The simplest mitigation is not clever math. It is more independent sources of data.
+### Actor diversity
 
-### Independent Rollout Sources
+If all actors share the same narrow reset distribution, more actors reproduce the same region faster.
 
-Use:
+Diversify through:
 
-- More independently seeded environments
-- More randomized initial states
-- More diverse task instances
-- More independent training seeds
-- More evaluation episodes
-- More opponent snapshots in self-play
+- randomized starts;
+- domain randomization;
+- task or prompt stratification;
+- policy-temperature mixtures;
+- opponent populations;
+- curriculum stages with explicit evaluation weights.
 
-A3C (Mnih et al., [arXiv:1602.01783](https://arxiv.org/abs/1602.01783)) used parallel actor-learners to decorrelate experience and stabilize deep RL. IMPALA (Espeholt et al., [arXiv:1802.01561](https://arxiv.org/abs/1802.01561)) scaled this idea further with many actors feeding a central learner, while correcting actor-learner policy lag with V-trace.
+### Rollout allocation
 
-### Important Caveat
+Under a fixed transition budget $B$, choose number of actors $M$ and horizon $H$ such that
 
-Parallel environments reduce short-range temporal correlation.
+$$
+B=M H.
+$$
 
-They do not make the whole dataset iid.
+Longer $H$ captures delayed consequences but increases within-trajectory dependence. Larger $M$ increases independent starts but may truncate credit or increase bootstrapping.
 
-If all environments share the same simulator bug, reward misspecification, curriculum, or narrow reset distribution, more parallelism just gives more correlated evidence.
+Tune $M$ and $H$ jointly with GAE $\lambda$ and critic quality.
 
-### Trajectory-Level Statistics
+### Block and trajectory-level statistics
 
-For reporting, aggregate over:
+When dependence is local, aggregate into episodes or blocks before estimating uncertainty.
 
-- Episodes
-- Training seeds
-- Environment variants
-- Tasks
-- Checkpoints, if checkpoint selection is part of the method
+For episode returns $G_1,\ldots,G_n$, use those episodes as units rather than individual rewards.
 
-Do not bootstrap over raw timesteps as if they were iid.
+For continuing tasks, divide trajectories into blocks longer than the dominant autocorrelation scale, then test sensitivity to block length.
 
-Agarwal et al. ([arXiv:2108.13264](https://arxiv.org/abs/2108.13264)) argue for robust aggregate metrics such as interquartile mean (IQM), stratified bootstrap confidence intervals, and performance profiles. Henderson et al. ([arXiv:1709.06560](https://arxiv.org/abs/1709.06560)) and Colas et al. ([arXiv:1806.08295](https://arxiv.org/abs/1806.08295)) emphasize reproducibility, multiple seeds, and statistical power analysis.
+### Sparse-reward amplification
 
-### Sparse Rewards and Rare Events
+If informative events are too rare, variance reduction alone is insufficient. Change data collection.
 
-Sometimes the problem is not only variance, but lack of informative events.
+#### Hindsight relabeling
 
-Mitigation methods include:
+For goal-conditioned tasks, relabel achieved goals to turn failed attempts into informative successes.
 
-| Method | Core idea | Paper |
-|--------|-----------|-------|
-| Hindsight Experience Replay | Relabel failed trajectories as successes for achieved goals | Andrychowicz et al., [arXiv:1707.01495](https://arxiv.org/abs/1707.01495) |
-| Curiosity / intrinsic motivation | Reward prediction error or novelty | Pathak et al., [arXiv:1705.05363](https://arxiv.org/abs/1705.05363) |
-| Bootstrapped exploration | Use randomized value heads for temporally extended exploration | Osband et al., [arXiv:1602.04621](https://arxiv.org/abs/1602.04621) |
+#### Curiosity or information gain
 
-These methods do not make statistics magically clean. They change the data collection process so informative events happen more often.
+Increase visitation of novel or uncertain states. Audit for noisy-TV exploitation.
 
-### Practical Diagnostics
+#### Bootstrapped exploration
 
-| Diagnostic | What to look for |
-|------------|------------------|
-| Reward autocorrelation | Long positive tails mean low effective sample size |
-| Advantage autocorrelation | Correlated updates may overcount evidence |
-| Per-episode return histogram | Rare successes or heavy tails |
-| Seed-level variance | Whether the method is reliable or just lucky |
-| State visitation diversity | Whether more data is genuinely different |
+Use coherent randomized value hypotheses rather than independent action noise.
+
+#### Curriculum
+
+Shift training mass toward tasks with nondegenerate success probability. Maintain a fixed evaluation distribution so curriculum improvement is not confused with easier data.
+
+### Rare-event estimators
+
+For a success probability $p$, observing zero successes in $n$ episodes does not prove $p=0$. The one-sided upper confidence bound can still be substantial.
+
+When rare failures matter, report:
+
+- exact event counts;
+- exposure time;
+- binomial or survival intervals;
+- worst-case task slices;
+- importance of each event, not only frequency.
+
+### Robust aggregation
+
+Across tasks and seeds, report more than a mean.
+
+#### Median
+
+Less sensitive to extreme tasks, but ignores magnitude beyond rank.
+
+#### Interquartile mean
+
+Sort all scores, remove the lowest and highest quartiles by mass, and average the middle half. IQM uses more data than a median while reducing extreme influence.
+
+#### Performance profile
+
+For normalized score $X$, plot
+
+$$
+P(X\geq\tau)
+$$
+
+as threshold $\tau$ varies. This reveals whether one method wins broadly or only on a few tasks.
+
+#### Optimality gap
+
+If score is normalized so $1$ is a target level,
+
+$$
+\operatorname{Gap}
+=
+\mathbb E[\max(0,1-X)].
+$$
+
+The exact normalization and reference score must be stated.
+
+### Stratified bootstrap
+
+For multi-task, multi-seed benchmarks:
+
+1. resample tasks;
+2. within each selected task, resample seed outcomes;
+3. recompute the aggregate metric;
+4. use the bootstrap distribution for intervals.
+
+The hierarchy should match the generalization claim.
+
+### Diagnostic target
+
+A finite-sample mitigation should improve at least one of:
+
+- gradient stability across independent rollout subsets;
+- effective sample size;
+- success-event count;
+- interval width;
+- reliability across seeds;
+- state-coverage diversity.
+
+More wall-clock throughput alone is not statistical evidence.
 
 ---
 
 ## 44. Critic Error and Bootstrapping Bias
 
-### Plain English
+### Double estimators
 
-The critic is not just a predictor. In actor-critic methods, it shapes the actor's update.
+The max of noisy estimates is optimistically biased:
 
-If the critic is wrong in a way the actor can exploit, the actor may chase critic artifacts instead of real return.
+$$
+\mathbb E[\max_a\widehat Q(s,a)]
+\geq
+\max_aQ(s,a).
+$$
 
-This is especially dangerous in continuous control and offline RL, where the actor can propose actions far from the data.
+Double estimators separate selection from evaluation.
 
-### Double Estimators
+### Double DQN
 
-The max over unbiased noisy Q estimates creates positive selection bias:
+The online network selects
 
-$$\mathbb{E}[\max_a \hat{Q}(s,a)] \geq \max_a Q(s,a)$$
+$$
+a^*
+=
+\arg\max_{a'}Q_\theta(S_{t+1},a'),
+$$
 
-Double DQN reduces overestimation by using one network to select the action and another to evaluate it:
+and the target network evaluates:
 
-$$Y_t=R_{t+1}+\gamma(1-d_{t+1})Q_{\bar\theta}\left(S_{t+1},\arg\max_{a'}Q_\theta(S_{t+1},a')\right).$$
+$$
+\boxed{
+Y_t^{\mathrm{DDQN}}
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})
+Q_{\bar\theta}
+\left(S_{t+1},a^*\right).
+}
+$$
 
-Key paper: van Hasselt et al., Double DQN, [arXiv:1509.06461](https://arxiv.org/abs/1509.06461).
+Selection and evaluation errors are less correlated than in a single-network max, though not independent because networks share data and parameters over time.
 
-### Clipped Double Q in TD3
+### Twin critics in TD3
 
-TD3 uses two critics and takes the smaller target:
+For target action $\widetilde A_{t+1}$,
 
-$$Y_t=R_{t+1}+\gamma(1-d_{t+1})\min_{i=1,2}Q_{\bar\phi_i}(S_{t+1},\tilde A_{t+1}).$$
+$$
+\boxed{
+Y_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})
+\min_{i=1,2}
+Q_{\bar\phi_i}(S_{t+1},\widetilde A_{t+1}).
+}
+$$
 
-with:
+The minimum protects against critic-specific positive spikes.
 
-$$\tilde{A}_{t+1} = \pi_{\bar{\theta}}(S_{t+1}) + \epsilon$$
+It can introduce negative bias when one critic is systematically low. Monitor both individual critics and realized returns.
 
-where $\epsilon$ is clipped target-policy smoothing noise.
+### Target-policy smoothing
 
-TD3 combines:
+TD3 perturbs the target action:
 
-- Clipped double Q-learning
-- Delayed actor updates
-- Target-policy smoothing
-- Target networks
+$$
+\widetilde A_{t+1}
+=
+\mu_{\bar\theta}(S_{t+1})
++
+\operatorname{clip}(\varepsilon,-c,c),
+$$
 
-Key paper: Fujimoto et al., [arXiv:1802.09477](https://arxiv.org/abs/1802.09477).
+$$
+\varepsilon\sim\mathcal N(0,\sigma^2I).
+$$
 
-The statistical idea: prevent the actor from exploiting narrow, noisy Q peaks.
+This estimates value in a neighborhood rather than at one narrow action peak.
 
-### Target Networks and Averaging
+### Delayed actor updates
 
-DQN uses a target network:
+Updating the actor less frequently gives the critic more steps to fit new data before the actor chases its surface.
 
-$$Y_t=R_{t+1}+\gamma(1-d_{t+1})\max_{a'}Q_{\bar\theta}(S_{t+1},a').$$
+Ablate the actor-to-critic update ratio while holding environment interactions and total critic updates fixed.
 
-where $\bar{\theta}$ is updated more slowly than $\theta$.
+### Target networks
 
-This slows the moving-target problem. But the update frequency is a hyperparameter:
+Hard update:
 
-- Too fast: target moves with the online network
-- Too slow: target becomes stale
+$$
+\bar\theta\leftarrow\theta
+\quad\text{every }C\text{ steps}.
+$$
 
-Averaged-DQN (Anschel et al., [arXiv:1611.01929](https://arxiv.org/abs/1611.01929)) averages past Q estimates to reduce target variance.
+Soft update:
 
-### Ensembles and Pessimistic Aggregation
+$$
+\bar\theta
+\leftarrow
+\tau\theta+(1-\tau)\bar\theta.
+$$
 
-Critic ensembles provide disagreement and can reduce single-network hallucination. Disagreement is not automatically calibrated epistemic uncertainty: shared data, architecture, initialization, and optimization can produce shared blind spots.
+Tune against two diagnostics:
 
-A generic ensemble target is:
+- target drift between updates;
+- target staleness relative to current realized returns.
 
-$$Y_t = R_{t+1} + \gamma \operatorname{Agg}\{Q_{\bar{\phi}_1}(S_{t+1},A'),\ldots,Q_{\bar{\phi}_K}(S_{t+1},A')\}$$
+A slowly changing wrong target is still wrong.
 
-where $\operatorname{Agg}$ may be:
+### Averaging and ensembles
 
-- Minimum
-- Clipped minimum
-- Lower quantile
-- Truncated average
-- Random subset minimum
+An ensemble target can be
 
-Examples:
+$$
+Y_t
+=
+R_{t+1}
++
+\gamma
+\operatorname{Agg}
+\left
+\{
+Q_{\bar\phi_1}(S',A'),\ldots,Q_{\bar\phi_K}(S',A')
+\right\}.
+$$
 
-| Method | Mitigation |
-|--------|------------|
-| REDQ ([arXiv:2101.05982](https://arxiv.org/abs/2101.05982)) | Ensemble critics with randomized in-target minimization |
-| TQC ([arXiv:2005.04269](https://arxiv.org/abs/2005.04269)) | Distributional critics plus truncation of high quantiles |
-| SAC variants | Entropy-regularized stochastic actors with double critics |
+Possible aggregators:
 
-More pessimism reduces overestimation, but can underexploit real high-value actions.
+- mean;
+- minimum;
+- lower quantile;
+- truncated mean;
+- minimum of a random subset.
 
-### Offline Critic Pessimism
+The aggregator encodes optimism or pessimism.
 
-Offline RL makes bootstrapping bias worse because Bellman backups can query unseen actions.
+### Ensemble disagreement
 
-Mitigations:
+Define
 
-| Method | Core idea | Paper |
-|--------|-----------|-------|
-| BCQ | Restrict candidate actions toward data-supported actions | [arXiv:1812.02900](https://arxiv.org/abs/1812.02900) |
-| BEAR | Constrain learned policy to stay near behavior support | [arXiv:1906.00949](https://arxiv.org/abs/1906.00949) |
-| CQL | Penalize high Q-values on out-of-distribution actions | [arXiv:2006.04779](https://arxiv.org/abs/2006.04779) |
-| TD3+BC | Add behavior-cloning regularization to TD3 actor | [arXiv:2106.06860](https://arxiv.org/abs/2106.06860) |
-| IQL | Avoid querying unseen actions by expectile value learning and advantage-weighted BC | [arXiv:2110.06169](https://arxiv.org/abs/2110.06169) |
-| SPIBB | Safe policy improvement with baseline bootstrapping | [arXiv:1712.06924](https://arxiv.org/abs/1712.06924) |
+$$
+u_Q(s,a)
+=
+\operatorname{Std}_k
+\left[Q_{\phi_k}(s,a)\right].
+$$
 
-Teaching line:
+Use disagreement to:
 
-> Critic error is not just prediction error; in actor-critic, critic error is optimization bait.
+- flag unsupported actor actions;
+- penalize uncertain targets;
+- allocate real data collection;
+- stop model rollouts.
+
+Validate that disagreement predicts actual error. Identical data pipelines and architectures can produce falsely low disagreement.
+
+### Distributional critics
+
+A distributional critic estimates a return distribution $Z(s,a)$ rather than only the mean.
+
+Risk-aware summaries include:
+
+- quantiles;
+- lower-tail value;
+- conditional value at risk;
+- truncated upper quantiles.
+
+Distributional modeling represents return randomness. It does not automatically distinguish epistemic uncertainty from aleatoric return variation.
+
+### Pessimism in offline RL
+
+The offline actor should not exploit unsupported critic values.
+
+#### Behavior constraints
+
+Restrict $\pi$ toward behavior support:
+
+$$
+D(\pi(\cdot\mid s),\beta(\cdot\mid s))
+\leq\varepsilon.
+$$
+
+#### Conservative Q penalty
+
+Lower values away from dataset actions, as in CQL.
+
+#### Advantage-weighted behavior cloning
+
+Use only observed actions and weight them by estimated advantage, as in IQL.
+
+#### Lower-confidence value
+
+Optimize
+
+$$
+Q_{\mathrm{pess}}(s,a)
+=
+\overline Q(s,a)-\alpha\nu_Q(s,a).
+$$
+
+The confidence penalty is only as meaningful as the uncertainty estimate.
+
+### Safe policy improvement
+
+A conservative update can require evidence before deviating from a baseline. In low-count state-action regions, retain baseline behavior; in high-confidence regions, permit improvement.
+
+This protects against unsupported changes but can be overly conservative in large spaces where count or confidence estimates are weak.
+
+### Critic mitigation checklist
+
+- compare predicted value with realized return;
+- stratify by action support and return quantile;
+- inspect both critics, not only their minimum;
+- test longer-return targets;
+- audit terminal masks;
+- vary target-update speed;
+- measure actor action distance from replay support;
+- ablate pessimism strength.
 
 ---
 
 ## 45. Off-Policy Evaluation and Support Mismatch
 
-### Plain English
+### Begin with identifiability
 
-Off-policy evaluation asks:
+Before choosing an estimator, ask whether the target policy is covered by the data.
 
-> How good is target policy $\pi$ using data from behavior policy $b$?
+If
 
-The core obstacle is support:
+$$
+b(a\mid s)=0
+\quad\text{and}\quad
+\pi(a\mid s)>0,
+$$
 
-$$b(a \mid s) = 0, \quad \pi(a \mid s) > 0$$
+no importance-weight estimator can recover the missing outcome.
 
-If the behavior policy never tried the action, the data alone cannot tell us whether it is good.
+Mitigations are:
 
-### Importance Sampling Diagnostics
+- collect new data;
+- restrict the target policy;
+- introduce a model with explicit extrapolation assumptions;
+- return a partial-identification or sensitivity interval rather than a point estimate.
 
-Trajectory importance sampling uses:
+### Weighted importance sampling
 
-$$\rho(\tau) = \prod_{t=0}^{T-1}\frac{\pi(A_t \mid S_t)}{b(A_t \mid S_t)}$$
+$$
+\widehat V_{\mathrm{WIS}}
+=
+\frac{\sum_i\rho_iG_i}{\sum_i\rho_i}.
+$$
 
-A required diagnostic is the effective sample size of weights:
+Use when ordinary IS variance is prohibitive and finite-sample bias is acceptable.
 
-$$ESS = \frac{\left(\sum_{i=1}^N \rho_i\right)^2}{\sum_{i=1}^N \rho_i^2}$$
+Always report ESS and the largest normalized weight
 
-If $ESS$ is small, the estimate is dominated by a few trajectories.
+$$
+\max_i
+\frac{\rho_i}{\sum_j\rho_j}.
+$$
 
-### Weighted and Truncated IS
+### Per-decision importance sampling
 
-Weighted/self-normalized importance sampling:
+For each reward, use only the ratios needed to reach it:
 
-$$\hat{V}_{WIS} = \frac{\sum_i \rho_i G_i}{\sum_i \rho_i}$$
+$$
+\widehat V_{\mathrm{PDIS}}
+=
+\frac1N
+\sum_i
+\sum_{t=0}^{T_i-1}
+\gamma^t
+\rho_{0:t}^{(i)}R_{t+1}^{(i)}.
+$$
 
-usually lowers variance but introduces finite-sample bias.
+This reduces unnecessary horizon products but does not solve missing support.
 
-Truncated importance sampling:
+### Truncated ratios
 
-$$\bar{\rho}_t = \min(c,\rho_t)$$
+Use
 
-also lowers variance but changes the estimator.
+$$
+\bar\rho_t=\min(c,\rho_t).
+$$
 
-Teaching point:
+Choose $c$ through a predeclared bias-variance analysis, not by selecting the threshold with the best test result.
 
-> Clipping ratios is not free stability. It trades variance for bias.
+Plot the estimate and interval as functions of $c$.
 
-### Doubly Robust OPE
+### Doubly robust OPE
 
-Doubly robust estimators combine:
+A doubly robust estimator combines a learned value model with IS corrections.
 
-- A model or value estimate
-- Importance-sampling corrections
+Let
 
-Stylized one-step form:
+$$
+\widehat V(s)
+=
+\sum_a\pi(a\mid s)\widehat Q(s,a).
+$$
 
-$$\hat{V}_{DR} = \hat{V}(S_0) + \rho_0\left(R_1 + \gamma \hat{V}(S_1) - \hat{Q}(S_0,A_0)\right)$$
+A finite-horizon sequential form is
 
-In sequential settings, the recursion continues over the trajectory.
+$$
+\boxed{
+\widehat V_{\mathrm{DR}}
+=
+\widehat V(S_0)
++
+\sum_{t=0}^{T-1}
+\gamma^t\rho_{0:t}
+\left[
+R_{t+1}
++
+\gamma\widehat V(S_{t+1})
+-
+\widehat Q(S_t,A_t)
+\right].
+}
+$$
 
-Key papers:
+The model supplies a low-variance baseline. Importance-weighted TD residuals correct model error.
 
-- Jiang and Li, Doubly Robust Off-policy Value Evaluation, [arXiv:1511.03722](https://arxiv.org/abs/1511.03722)
-- Thomas and Brunskill, Data-Efficient OPE / MAGIC, [arXiv:1604.00923](https://arxiv.org/abs/1604.00923)
+The “doubly robust” name refers to consistency under alternative nuisance-model correctness conditions in the appropriate statistical setup. Finite-sample reliability still depends on support, horizon, model quality, and weight tails.
 
-DR can reduce variance when the model is good, while remaining unbiased under the right conditions. If both the model and weights are poor, it can still fail.
+### Weighted doubly robust and MAGIC
 
-### Marginalized and Density-Ratio Methods
+Weighted variants normalize ratios to reduce variance. MAGIC combines estimators with different truncation horizons to trade bias and variance adaptively.
 
-Instead of multiplying action ratios over entire trajectories, marginalized IS and DICE-style methods estimate state-action occupancy ratios:
-
-$$w(s,a) = \frac{d^\pi(s,a)}{d^b(s,a)}$$
-
-This can reduce horizon-dependent variance.
-
-Representative papers:
-
-- Marginalized IS, Xie et al., [arXiv:1906.03393](https://arxiv.org/abs/1906.03393)
-- DualDICE, Nachum et al., [arXiv:1906.04733](https://arxiv.org/abs/1906.04733)
-- GenDICE, Zhang et al., [arXiv:2002.09072](https://arxiv.org/abs/2002.09072)
-- CoinDICE, Dai et al., [arXiv:2010.11652](https://arxiv.org/abs/2010.11652)
+These methods require careful covariance estimation and can become unstable with few trajectories.
 
 ### Fitted Q Evaluation
 
-Fitted Q Evaluation (FQE) learns a value function for a fixed policy from offline data:
+FQE learns $Q^\pi$ from offline data while holding the target policy fixed.
 
-$$\hat{Q}_{k+1}\leftarrow\arg\min_Q\sum_{(s,a,r,s',d)\in\mathcal D}\left(Q(s,a)-[r+\gamma(1-d)\mathbb E_{a'\sim\pi(\cdot|s')}\hat Q_k(s',a')]\right)^2.$$
+At iteration $k$, solve approximately
 
-It avoids explicit trajectory-ratio products, but depends on function approximation and coverage.
+$$
+\widehat Q_{k+1}
+=
+\arg\min_Q
+\sum_{(s,a,r,s',d)\in\mathcal D}
+\left[
+Q(s,a)
+-
+\left(
+ r+
+\gamma(1-d)
+\mathbb E_{a'\sim\pi(\cdot\mid s')}
+\widehat Q_k(s',a')
+\right)
+\right]^2.
+$$
 
-Key papers include minimax and differentiable FQE analyses such as Duan and Wang ([arXiv:2002.09516](https://arxiv.org/abs/2002.09516)) and Zhang et al. ([arXiv:2202.04970](https://arxiv.org/abs/2202.04970)).
+Then estimate
 
-### Practical Checklist
+$$
+\widehat V^\pi
+=
+\mathbb E_{S_0\sim\rho_0,\,A_0\sim\pi}
+\left[
+\widehat Q(S_0,A_0)
+\right].
+$$
 
-Before trusting OPE, report:
+FQE avoids trajectory-ratio products. It replaces them with function-approximation and coverage assumptions.
 
-- Behavior policy, if known
-- Target policy
-- Support diagnostics
-- Weight quantiles
-- ESS
-- Horizon
-- Whether ratios were clipped
-- Model class for FQE/DR
-- Confidence intervals
-- Sensitivity to clipping thresholds
+### Occupancy-ratio methods
+
+Instead of trajectory products, estimate
+
+$$
+w(s,a)
+=
+\frac{d^\pi(s,a)}{d^b(s,a)}.
+$$
+
+Then
+
+$$
+V^\pi
+=
+\frac1{1-\gamma}
+\mathbb E_{(s,a)\sim d^b}
+\left[
+ w(s,a)r(s,a)
+\right]
+$$
+
+under the normalized discounted-occupancy convention.
+
+DICE-style methods estimate $w$ through moment or saddle-point conditions induced by stationary flow constraints.
+
+They avoid explicit horizon products but introduce density-ratio function approximation and optimization error.
+
+### Model-based OPE
+
+Fit a dynamics and reward model, simulate the target policy, and estimate return.
+
+This can work with strong predictive structure and poor action-probability logging. It is vulnerable to model exploitation and compounding error.
+
+Use:
+
+- ensemble uncertainty;
+- horizon sensitivity;
+- real-data calibration;
+- alternative model classes;
+- pessimistic intervals.
+
+### OPE estimator selection guide
+
+| Data and target relationship | Preferred starting point | Main warning |
+|---|---|---|
+| target very close to known behavior, short horizon | IS or WIS | weight tails |
+| moderate mismatch, reasonable value model | DR or weighted DR | both model and weights can fail |
+| long horizon, broad data coverage | FQE plus sensitivity checks | function-approximation bias |
+| stationary logged process with ratio modeling | occupancy-ratio method | difficult density-ratio optimization |
+| known or highly predictable dynamics | model-based OPE | compounding model error |
+| support missing | constrain policy or collect data | point identification impossible |
+
+### OPE reporting protocol
+
+Report:
+
+- dataset size in trajectories and transitions;
+- behavior-policy source and probability logging;
+- target policy;
+- horizon and discount;
+- ratio quantiles and ESS;
+- clipping or normalization;
+- model architecture and validation;
+- estimator disagreement;
+- interval construction;
+- sensitivity to target-policy distance.
 
 ---
 
 ## 46. Policy-Gradient Variance Reduction
 
-### Plain English
+### State-only baselines
 
-Policy-gradient estimators are noisy because they multiply:
+For score
 
-$$\nabla_\theta \log \pi_\theta(A_t \mid S_t)$$
+$$
+z_t=\nabla_\theta\log\pi_\theta(A_t\mid S_t),
+$$
 
-by a sampled return or advantage.
+and any $b(S_t)$,
 
-Variance reduction removes parts of the learning signal that do not help distinguish good actions from bad actions.
+$$
+\mathbb E[b(S_t)z_t]=0.
+$$
 
-### State-Only Baselines
+This is the first mitigation to use because it reduces variance without changing expectation.
 
-Subtracting any state-only baseline does not bias the policy gradient:
+### Learn the baseline on separate targets
 
-$$\mathbb{E}_\pi[b(S_t)\nabla_\theta \log \pi_\theta(A_t \mid S_t)] = 0$$
+Fit $V_\phi$ to returns or $\lambda$-returns:
 
-So:
+$$
+L_V(\phi)
+=
+\mathbb E
+\left[
+\left(V_\phi(S_t)-\widehat V_t^{\mathrm{target}}\right)^2
+\right].
+$$
 
-$$\nabla_\theta J(\theta)=\mathbb{E}_\pi[(G_t-b(S_t))\nabla_\theta\log\pi_\theta(A_t\mid S_t)]$$
+Prevent leakage by:
 
-This is one of the cleanest theoretical results in policy-gradient methods.
+- computing targets with stop-gradient;
+- using held-out or cross-fitted predictions when estimating scientific quantities;
+- monitoring value calibration, not only training loss.
 
-### Action-Dependent Baselines
+### Action-dependent control variates
 
-State-only baselines are not the only possible control variates. Action-dependent baselines can also be unbiased if constructed carefully.
+Subtracting an arbitrary $b(s,a)$ biases the policy gradient because
 
-Wu et al. ([arXiv:1803.07246](https://arxiv.org/abs/1803.07246)) study action-dependent factorized baselines for variance reduction.
+$$
+\mathbb E_{a\sim\pi}
+\left[b(s,a)\nabla\log\pi(a\mid s)\right]
+$$
 
-The teaching distinction:
+need not vanish.
 
-- Arbitrary action-dependent subtraction can bias the gradient.
-- Structured action-dependent control variates can be unbiased.
+Structured action-dependent baselines can remain unbiased when an analytic correction term is added or when the policy factorizes and the baseline excludes the sampled component appropriately.
 
-### Q-Prop
+The design must show the cancellation explicitly.
 
-Q-Prop uses a first-order Taylor expansion of an off-policy critic as a control variate while retaining an on-policy residual correction. The exact estimator depends on the reparameterized policy and critic derivative; a vague pseudo-equation can hide the cancellation, so consult the paper's estimator before implementation. The teaching idea is to reduce variance without replacing the on-policy signal entirely with the critic.
+### Q-Prop principle
 
-Key paper: Gu et al., [arXiv:1611.02247](https://arxiv.org/abs/1611.02247).
+Q-Prop combines:
 
-### Trajectory-Wise and SVRG-Style Control Variates
+- an on-policy Monte Carlo residual, preserving correction for critic error;
+- a first-order expansion of an off-policy critic as a control variate.
 
-Other variance-reduction methods borrow ideas from stochastic optimization:
+The central idea is not “replace return with Q.” It is “subtract a correlated critic approximation and add back its tractable expectation.”
 
-| Method | Idea | Paper |
-|--------|------|-------|
-| Trajectory-wise control variates | Build control variates over full trajectories | Cheng et al., [arXiv:1908.03263](https://arxiv.org/abs/1908.03263) |
-| SVRPG | Stochastic variance-reduced policy gradient | Papini et al., [arXiv:1806.05618](https://arxiv.org/abs/1806.05618) |
-| ACKTR | Natural-gradient-style actor-critic approximation | Wu et al., [arXiv:1708.05144](https://arxiv.org/abs/1708.05144) |
+Implement the exact estimator from the paper; an incomplete pseudo-equation can omit the correction that preserves expectation.
 
-These methods are useful for teaching because they connect RL variance reduction to standard estimator design.
+### Reparameterization gradients
 
-### Advantage Normalization
+For a differentiable stochastic policy
 
-Many PPO implementations use:
+$$
+A=f_\theta(S,\varepsilon),
+\qquad
+\varepsilon\sim p(\varepsilon),
+$$
 
-$$\tilde{A}_t = \frac{\hat{A}_t - \mu_A}{\sigma_A + \epsilon}$$
+one can differentiate through $f_\theta$ and a differentiable critic:
 
-This stabilizes gradient scale and optimizer behavior.
+$$
+\nabla_\theta
+\mathbb E_\varepsilon
+\left[Q(S,f_\theta(S,\varepsilon))\right].
+$$
 
-But it is heuristic:
+This often has lower variance than a score-function gradient, but it depends directly on critic derivatives and model smoothness.
 
-- It changes the batch-relative weighting of samples.
-- It can change signs relative to the batch mean.
-- It interacts with PPO clipping and entropy bonuses.
-- It makes the update depend on other samples in the batch.
+### Common random numbers
 
-Teaching line:
+For comparing two policies or hyperparameters in simulation, use matched environment randomness where valid. Paired returns
 
-> State-only baselines have a clean unbiasedness proof. Batch advantage normalization is a practical stabilizer, not the same theorem.
+$$
+G_i^{(A)}-G_i^{(B)}
+$$
+
+can have lower variance than independent comparisons.
+
+This is an evaluation control variate, not a training theorem.
+
+### Advantage normalization safeguards
+
+If advantages are standardized:
+
+1. log raw advantages;
+2. normalize over the intended unit—global batch, task, prompt group, or minibatch;
+3. avoid silently changing the unit across implementations;
+4. test sensitivity with and without centering;
+5. report interactions with clipping and reward scale.
+
+### Gradient clipping
+
+Clip global norm:
+
+$$
+g
+\leftarrow
+ g\min\left(1,\frac{c}{\|g\|}\right).
+$$
+
+This prevents a single batch from causing an arbitrarily large parameter step. It biases the stochastic gradient and can hide recurring outliers. Log the pre-clip norm and clipped fraction.
+
+### Larger batches
+
+Larger batches reduce sampling noise only when they add sufficiently independent trajectories. Increasing batch size while holding the number of actors fixed may mostly add correlated timesteps.
+
+Match optimizer learning rate and update count when comparing batch sizes.
 
 ---
 
 ## 47. GAE, Retrace, and V-Trace
 
-### Plain English
+### GAE tuning as critic-trust tuning
 
-GAE controls the trust placed in the critic.
+$$
+\widehat A_t^{\gamma,\lambda}
+=
+\sum_{l\geq0}
+(\gamma\lambda)^l\delta_{t+l}.
+$$
 
-Retrace and V-trace extend the same idea to off-policy or distributed settings, using truncated corrections to control variance.
+Tune $\lambda$ jointly with:
 
-### GAE Recap
+- rollout horizon;
+- discount;
+- reward sparsity;
+- critic architecture;
+- value-loss coefficient;
+- terminal handling.
 
-GAE uses:
-
-$$\hat{A}_t^{GAE(\gamma,\lambda)} = \sum_{l=0}^{T-t-1}(\gamma\lambda)^l\delta_{t+l}$$
-
-where:
-
-$$\delta_t = R_{t+1}+\gamma \hat{V}(S_{t+1})-\hat{V}(S_t)$$
-
-The effective horizon is:
-
-$$H_{GAE} \approx \frac{1}{1-\gamma\lambda}$$
-
-Key paper: Schulman et al., [arXiv:1506.02438](https://arxiv.org/abs/1506.02438).
-
-### How to Tune Lambda
-
-Lower $\lambda$:
-
-- Lower variance
-- More dependence on critic correctness
-- Often good for dense rewards and accurate critics
-
-Higher $\lambda$:
-
-- More sampled-return information
-- Less one-step critic bias
-- Higher variance
-- Often useful for sparse or delayed rewards
-
-Do not tune $\lambda$ alone. Tune it with:
-
-- Rollout length
-- Discount factor
-- Value-loss coefficient
-- Critic architecture
-- Reward normalization
-- Time-limit handling
+Use Monte Carlo comparison on short complete episodes to estimate critic-induced bias.
 
 ### Retrace
 
-Retrace uses truncated importance weights for off-policy multi-step returns.
+Retrace constructs a multi-step off-policy return with truncated coefficients.
 
-A simplified form:
+Let
 
-$$Q^{ret}_t = Q(S_t,A_t) + \sum_{k=t}^{T-1}\gamma^{k-t}\left(\prod_{i=t+1}^{k} c_i\right)\delta_k Q$$
+$$
+\rho_t
+=
+\frac{\pi(A_t\mid S_t)}{b(A_t\mid S_t)}
+$$
 
-where:
+and
 
-$$c_i = \lambda \min\left(1,\frac{\pi(A_i|S_i)}{b(A_i|S_i)}\right)$$
+$$
+c_t
+=
+\lambda\min(1,\rho_t).
+$$
 
-Key paper: Munos et al., Safe and Efficient Off-Policy RL, [arXiv:1606.02647](https://arxiv.org/abs/1606.02647).
+Define TD residual
 
-Retrace's lesson: truncate ratios to control variance, but preserve enough correction to make off-policy data useful.
+$$
+\delta_t^Q
+=
+R_{t+1}
++
+\gamma\mathbb E_{a'\sim\pi(\cdot\mid S_{t+1})}
+Q(S_{t+1},a')
+-
+Q(S_t,A_t).
+$$
 
-### V-Trace
+A Retrace target has the form
 
-V-trace corrects policy lag in distributed actor-learner systems such as IMPALA.
+$$
+\boxed{
+Q_t^{\mathrm{ret}}
+=
+Q(S_t,A_t)
++
+\sum_{k=t}^{T-1}
+\gamma^{k-t}
+\left(
+\prod_{i=t+1}^{k}c_i
+\right)
+\delta_k^Q.
+}
+$$
 
-Stylized target:
+The empty product for $k=t$ is $1$.
 
-$$v_s = V(x_s) + \sum_{t=s}^{s+n-1}\gamma^{t-s}\left(\prod_{i=s}^{t-1}c_i\right)\rho_t\left(r_t+\gamma V(x_{t+1})-V(x_t)\right)$$
+Truncation controls variance while preserving a contraction-style fixed-point property under the method's assumptions.
 
-with clipped weights:
+### Interpreting Retrace coefficients
 
-$$\rho_t = \min(\bar{\rho}, \frac{\pi(a_t|x_t)}{\mu(a_t|x_t)}), \quad c_t = \min(\bar{c}, \frac{\pi(a_t|x_t)}{\mu(a_t|x_t)})$$
+- if behavior and target agree, $\rho\approx1$ and traces extend;
+- if mismatch is large, $c_t$ is capped;
+- $\lambda$ controls trace length;
+- unsupported actions remain impossible to correct.
 
-Key paper: IMPALA, [arXiv:1802.01561](https://arxiv.org/abs/1802.01561).
+### V-trace
 
-### Practical Diagnostics
+V-trace addresses actor-learner policy lag in distributed systems.
 
-- Compare GAE advantages to Monte Carlo returns on short episodes.
-- Track value error by timestep.
-- Sweep $\lambda$ and rollout length together.
-- Monitor off-policy ratio distributions for Retrace/V-trace.
-- Check whether clipping thresholds make ESS reasonable.
+Let behavior be $\mu$ and target be $\pi$. Define
+
+$$
+\rho_t
+=
+\min\left(
+\bar\rho,
+\frac{\pi(A_t\mid X_t)}{\mu(A_t\mid X_t)}
+\right),
+$$
+
+$$
+c_t
+=
+\min\left(
+\bar c,
+\frac{\pi(A_t\mid X_t)}{\mu(A_t\mid X_t)}
+\right).
+$$
+
+The corrected residual is
+
+$$
+\delta_t^V
+=
+\rho_t
+\left[
+R_{t+1}
++
+\gamma V(X_{t+1})
+-
+V(X_t)
+\right].
+$$
+
+The target is
+
+$$
+\boxed{
+v_s
+=
+V(X_s)
++
+\sum_{t=s}^{s+n-1}
+\gamma^{t-s}
+\left(
+\prod_{i=s}^{t-1}c_i
+\right)
+\delta_t^V.
+}
+$$
+
+The $\rho$ coefficient controls the immediate correction; $c$ controls trace propagation.
+
+### Policy-lag diagnostics
+
+In distributed training, log:
+
+- actor policy version;
+- learner policy version;
+- distribution of policy age;
+- ratio quantiles by age;
+- V-trace coefficient saturation;
+- performance by actor lag.
+
+Adding V-trace does not make arbitrarily stale data harmless.
+
+### Choosing among GAE, Retrace, and V-trace
+
+| Setting | Natural choice | Main condition |
+|---|---|---|
+| fresh on-policy rollouts | GAE | critic and truncation quality |
+| replayed off-policy trajectories | Retrace | behavior probabilities and support |
+| distributed actor-learner lag | V-trace | logged behavior policy and bounded lag |
 
 ---
 
 ## 48. Trust Regions, Entropy, and PPO Stabilization
 
-### Plain English
+### Trust-region principle
 
-Policy optimization fails when the new policy moves too far from the data that justified the update.
+An update should not move the policy so far that the data used to justify it become irrelevant.
 
-Trust regions, KL penalties, entropy bonuses, and PPO clipping all try to preserve overlap between the policy that collected data and the policy being trained.
+TRPO solves approximately
 
-### TRPO
+$$
+\max_\theta
+\mathbb E_t
+\left[
+\frac{\pi_\theta(A_t\mid S_t)}
+{\pi_{\mathrm{old}}(A_t\mid S_t)}
+\widehat A_t
+\right]
+$$
 
-TRPO optimizes a surrogate objective subject to a KL constraint:
+subject to
 
-$$\max_\theta \mathbb{E}_t\left[\frac{\pi_\theta(A_t|S_t)}{\pi_{\theta_{\text{old}}}(A_t|S_t)}\hat{A}_t\right]$$
+$$
+\mathbb E_t
+D_{\mathrm{KL}}
+\left(
+\pi_{\mathrm{old}}(\cdot\mid S_t)
+\|\pi_\theta(\cdot\mid S_t)
+\right)
+\leq\delta.
+$$
 
-subject to:
+The practical constraint is sampled and average, not worst-case over all states.
 
-$$\mathbb{E}_t[D_{KL}(\pi_{\theta_{\text{old}}}(\cdot|S_t)\|\pi_\theta(\cdot|S_t))]\leq \delta$$
+### PPO stabilization package
 
-Key paper: Schulman et al., [arXiv:1502.05477](https://arxiv.org/abs/1502.05477).
+PPO-Clip is
 
-TRPO has a clearer approximate trust-region story than PPO, but practical neural TRPO still uses approximations: sampled KL, estimated advantages, conjugate gradient, and line search.
+$$
+L^{\mathrm{CLIP}}
+=
+\mathbb E_t
+\min
+\left(
+ r_t\widehat A_t,
+\operatorname{clip}(r_t,1-\epsilon,1+\epsilon)\widehat A_t
+\right).
+$$
 
-### PPO
+A robust implementation adds:
 
-PPO-Clip replaces the hard constraint with clipping:
+- fresh rollout collection;
+- raw-advantage logging;
+- target-KL monitoring;
+- ratio-tail monitoring;
+- clip-fraction monitoring;
+- value calibration;
+- entropy monitoring;
+- gradient clipping;
+- early stopping of epochs;
+- independent evaluation.
 
-$$L^{CLIP}(\theta) = \mathbb{E}_t\left[\min(r_t(\theta)\hat{A}_t,\text{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat{A}_t)\right]$$
+### Target-KL early stopping
 
-Key paper: Schulman et al., [arXiv:1707.06347](https://arxiv.org/abs/1707.06347).
+After each epoch, estimate
 
-PPO is simple and effective, but clipping only limits the sampled-action surrogate. It does not guarantee small KL everywhere.
+$$
+\widehat D_{\mathrm{KL}}
+\left(
+\pi_{\mathrm{old}}\|\pi_\theta
+\right).
+$$
 
-Relevant critiques and refinements:
+Stop reusing the batch if
 
-- Truly PPO, [arXiv:1903.07940](https://arxiv.org/abs/1903.07940)
-- Revisiting Design Choices in PPO, [arXiv:2009.10897](https://arxiv.org/abs/2009.10897)
-- Implementation Matters in Deep Policy Gradients, [arXiv:2005.12729](https://arxiv.org/abs/2005.12729)
-- What Matters in On-Policy RL?, [arXiv:2006.05990](https://arxiv.org/abs/2006.05990)
+$$
+\widehat D_{\mathrm{KL}}>d_{\mathrm{target}}.
+$$
 
-### Entropy Regularization
+This directly addresses accumulated drift. It does not control unseen states or correct bad advantages.
 
-Entropy regularization encourages stochastic policies:
+### Adaptive KL penalty
 
-$$J(\pi) = \mathbb{E}\left[\sum_t \gamma^t(R_{t+1} + \alpha \mathcal{H}(\pi(\cdot|S_t)))\right]$$
+Optimize
 
-It preserves action support and helps exploration.
+$$
+L^{\mathrm{sur}}
+-
+\beta D_{\mathrm{KL}}.
+$$
 
-Soft Actor-Critic (SAC) turns this into a central objective and adapts entropy-regularized actor-critic to continuous control. Key papers: [arXiv:1801.01290](https://arxiv.org/abs/1801.01290) and [arXiv:1812.05905](https://arxiv.org/abs/1812.05905).
+Adjust $\beta$ based on measured KL. Use positive parameterization such as $\log\beta$.
+
+The controller needs its own stability settings. Aggressive adaptation can oscillate.
+
+### Entropy regularization
+
+Add
+
+$$
+\alpha\mathcal H(\pi(\cdot\mid s)).
+$$
+
+Possible schedules:
+
+- fixed coefficient;
+- linear decay;
+- performance-triggered decay;
+- target-entropy adaptation.
+
+Monitor actual entropy. The same coefficient can have different effects across action dimensions and reward scales.
+
+### Minimum action variance
+
+For Gaussian policies, constrain
+
+$$
+\sigma_\theta(s)\geq\sigma_{\min}.
+$$
+
+This preserves exploration but can prevent precise control. Use as a temporary safeguard or stress-test parameter rather than an unexamined default.
+
+### Value clipping
+
+PPO implementations sometimes clip value updates around the old prediction:
+
+$$
+V_{\mathrm{clip}}
+=
+V_{\mathrm{old}}
++
+\operatorname{clip}
+\left(
+V_\theta-V_{\mathrm{old}},
+-\epsilon_V,
+\epsilon_V
+\right).
+$$
+
+The value loss uses the worse of clipped and unclipped errors. This limits rapid value changes but can slow correction of a badly wrong critic.
+
+Always log raw value error.
+
+### Separate actor and critic optimization
+
+Mitigations for interference include:
+
+- separate networks;
+- separate optimizers;
+- different learning rates;
+- alternating policy and value phases;
+- auxiliary distillation to preserve actor features.
+
+Phasic Policy Gradient separates policy and auxiliary value phases to reduce destructive interference while retaining representation sharing.
 
 ### Maximum a Posteriori Policy Optimization
 
-MPO frames policy improvement as a constrained inference/update problem. It separates:
+MPO separates policy improvement and projection.
 
-- An E-step that improves an action distribution under a KL constraint
-- An M-step that fits the parametric policy
+#### E-step
 
-Key paper: Abdolmaleki et al., [arXiv:1806.06920](https://arxiv.org/abs/1806.06920).
+Construct a nonparametric improved action distribution under a KL constraint. A solution has Boltzmann form
 
-This is another way to teach policy updates as distribution-shift-controlled estimation.
+$$
+q(a\mid s)
+\propto
+\pi_{\mathrm{old}}(a\mid s)
+\exp\left(\frac{Q(s,a)}{\eta}\right).
+$$
 
-### PPO Failure Mitigations
+#### M-step
 
-| PPO failure | Mitigation | Status |
-|-------------|------------|--------|
-| KL spike | Target-KL early stopping, lower LR, fewer epochs | Empirical stabilizer |
-| Stale-batch overfitting | Fewer epochs, larger/more diverse rollouts | Empirical |
-| Advantage outliers | Advantage clipping/normalization, inspect raw advantages | Heuristic |
-| Entropy collapse | Entropy bonus or schedule, action std floor | Empirical |
-| Critic interference | Separate networks, PPG, value-loss tuning | Empirical |
-| Reward-scale sensitivity | Reward normalization, PopArt | Empirical / theory-lite |
-| Gradient explosion | Gradient clipping, optimizer tuning | Empirical |
+Fit the parametric policy to $q$ while constraining policy change.
 
-Phasic Policy Gradient (PPG, [arXiv:2009.04416](https://arxiv.org/abs/2009.04416)) separates policy and value phases to reduce destructive interference between actor and critic learning.
+This makes distribution-shift control explicit and separates value-based improvement from policy fitting.
 
-### PPO With Statistical Safeguards
+### PPO safeguard pseudocode
 
 ```text
 for each update:
-    collect rollouts from pi_old
-    compute raw returns and raw GAE advantages
-    log advantage percentiles and value errors
-    normalize advantages for optimization, if desired
+    collect fresh rollouts from pi_old
+    compute raw returns and GAE advantages
+    audit terminal and truncation masks
+    log raw advantage and critic-error distributions
 
-    for epoch in PPO_epochs:
-        for minibatch in rollout_batch:
-            compute ratio r_t = pi_theta(a|s) / pi_old(a|s)
-            compute clipped surrogate
-            add value loss and entropy bonus
-            clip gradients
-            update theta
+    optionally normalize advantages once over the full rollout batch
 
-        estimate KL(pi_old || pi_theta)
-        log clip fraction and ratio p95/p99
-        if KL > target_KL:
-            stop PPO epochs early
+    for epoch in 1, ..., K:
+        for minibatch:
+            compute log-ratio and ratio
+            compute clipped policy objective
+            compute value loss and entropy bonus
+            backpropagate
+            log pre-clip gradient norm
+            clip gradient norm
+            optimizer step
 
-    evaluate periodically on independent episodes and seeds
+        compute sampled KL, ratio p95/p99, and clip fraction
+        if KL exceeds predeclared target:
+            break
+
+    evaluate the current policy on independent episodes
 ```
 
-This does not make PPO theoretically safe. It adds monitors that detect when the empirical approximation has left its useful regime.
+### Falsifying the “policy drift” diagnosis
+
+If reducing epochs and enforcing low KL do not change collapse, investigate:
+
+- critic target bias;
+- reward bugs;
+- environment nonstationarity;
+- advantage outliers;
+- action scaling;
+- insufficient exploration.
+
+A safeguard is useful only when it changes the mechanism it targets.
 
 ---
 
 ## 49. Replay, Nonstationarity, and Distribution Shift
 
-### Plain English
+### Replay-buffer controls
 
-Replay buffers solve one statistical problem and create another.
+Track for each sample:
 
-They break short-range correlation and improve sample reuse, but they train on a mixture of old policies:
+- collection time;
+- policy version;
+- environment version;
+- reward-model version;
+- priority;
+- episode identity;
+- recurrent sequence boundaries.
 
-$$\mu_{\mathcal{D}}(s,a) \approx \sum_i w_i d_{\pi_i}(s)\pi_i(a|s)$$
+### Buffer-size tradeoff
 
-The learner may be optimizing the current policy $\pi_\theta$ using critic targets from a stale behavior mixture.
+Large buffer:
 
-### Replay Buffer Controls
+- more diversity;
+- better rare-event retention;
+- older policy mixture;
+- more stale reward or dynamics.
 
-Mitigations:
+Small buffer:
 
-- Track sample age.
-- Track policy version.
-- Limit buffer size in nonstationary tasks.
-- Use prioritization carefully.
-- Rebalance rare but important transitions.
-- Avoid training recurrent policies on shuffled single timesteps.
+- fresher data;
+- less coverage;
+- greater temporal correlation;
+- catastrophic forgetting of rare events.
 
-Prioritized Experience Replay (Schaul et al., [arXiv:1511.05952](https://arxiv.org/abs/1511.05952)) samples transitions with high TD error more often. This can improve learning efficiency, but it changes the sampling distribution and requires correction weights.
+Choose buffer size based on environment stationarity and actor update speed, not a universal transition count.
 
-### Off-Policy Actor-Critic Corrections
+### Age-based sampling
 
-ACER (Wang et al., [arXiv:1611.01224](https://arxiv.org/abs/1611.01224)) combines experience replay with actor-critic updates, truncated importance sampling, and bias correction.
+Possible strategies:
 
-IMPALA ([arXiv:1802.01561](https://arxiv.org/abs/1802.01561)) addresses distributed actor-learner policy lag with V-trace.
+- hard maximum age;
+- exponential recency weighting;
+- stratified fresh-and-old mixture;
+- separate rare-event reservoir;
+- policy-distance-based filtering.
 
-DDPG ([arXiv:1509.02971](https://arxiv.org/abs/1509.02971)), TD3 ([arXiv:1802.09477](https://arxiv.org/abs/1802.09477)), and SAC ([arXiv:1801.01290](https://arxiv.org/abs/1801.01290)) use replay with off-policy actor-critic updates, relying on critic learning and regularization to manage mismatch.
+Recency weighting reduces staleness but can discard useful broad support.
 
-### Target Network Nonstationarity
+### Prioritized replay safeguards
 
-Target networks slow target drift, but introduce stale targets.
+- log sampling probability and importance weight;
+- anneal correction exponent $\beta$ explicitly;
+- cap priorities;
+- retain some uniform sampling;
+- update priorities after learning;
+- monitor whether a few transitions dominate updates.
 
-Hard update:
+High TD error may indicate learning value, noise, reward bugs, or irreducible stochasticity.
 
-$$\bar{\theta} \leftarrow \theta \quad \text{every } C \text{ steps}$$
+### Recurrent policies
 
-Soft update:
+Do not sample isolated timesteps when the hidden state depends on prior context. Sample contiguous sequences and either:
 
-$$\bar{\theta} \leftarrow \tau \theta + (1-\tau)\bar{\theta}$$
+- store the initial hidden state;
+- burn in the recurrent network before computing loss;
+- reconstruct hidden state from preceding observations.
 
-Small $\tau$ means stable but stale. Large $\tau$ means responsive but less stable.
+Shuffling sequences is compatible with preserving within-sequence order.
 
-### Multi-Agent and Self-Play
+### Off-policy actor-critic corrections
 
-In self-play or multi-agent RL, the environment is nonstationary from each learner's perspective.
+Methods such as ACER combine replay with truncated importance sampling and bias correction. Distributed methods such as IMPALA use V-trace for policy lag.
 
-Mitigations:
+Deterministic actor-critic methods rely more strongly on critic generalization because exact action-probability ratios may not be available.
 
-- Evaluate against fixed opponent snapshots.
-- Maintain opponent pools.
-- Separate training opponents from evaluation opponents.
-- Track exploitability or win-rate matrices, not only latest-opponent win rate.
+### Target-network schedules
+
+A target update is a low-pass filter. Tune using:
+
+- autocorrelation of target values;
+- online-target parameter distance;
+- value calibration;
+- learning stability;
+- adaptation after environment change.
+
+### Multi-agent opponent pools
+
+Maintain:
+
+- current opponents;
+- historical checkpoints;
+- exploiters or best responses;
+- fixed evaluation bots.
+
+Sample from the pool with an explicit distribution. Report cross-play matrices and population composition.
+
+### Reward-model and tool-version shift
+
+For agent or RLHF logs, changing judges or tools alters the environment.
+
+Store raw outputs so they can be rescored. Avoid mixing scalar rewards from incompatible versions without calibration.
 
 ---
 
 ## 50. Reliable Evaluation and Statistical Reporting
 
-### Plain English
+### Separate two questions
 
-Evaluation is itself an estimator.
+1. How good is this fixed trained policy?
+2. How reliable is this training method across reruns?
 
-If the evaluation protocol is noisy, the reported improvement may be noise.
+The first needs evaluation episodes. The second needs independent training runs.
 
-### Seeds
+### Seed-level summaries
 
-With $K$ training seeds and returns $R_1,\ldots,R_K$:
+For each seed, compute a predeclared policy summary, such as mean return over $m$ episodes. Then aggregate across seeds.
 
-$$\bar{R} = \frac{1}{K}\sum_{i=1}^K R_i$$
+Show individual seed values, especially when $K$ is small.
 
-and a rough 95% confidence interval is:
+### Robust metrics
 
-$$\bar{R} \pm t_{K-1,0.975}\frac{s}{\sqrt{K}}$$
+Report a set rather than one scalar:
 
-But with $K=3$ or $K=5$, this interval is often wide. Choose $K$ using expected run-to-run variance and the precision or power required for the main claim; no fixed seed count is universally sufficient.
+- mean;
+- median;
+- IQM;
+- lower-tail or worst-task score;
+- performance profile;
+- optimality gap.
 
-### Robust Aggregate Metrics
+The metric should match the claim. Safety or reliability claims need tail metrics, not only average score.
 
-Agarwal et al. recommend reporting more than a mean:
+### Paired budget-matched comparison
 
-| Metric | Why useful |
-|--------|------------|
-| Median | Less sensitive to outlier tasks |
-| Interquartile mean | Robust but still uses much of the data |
-| Optimality gap | Measures distance from best-known score |
-| Performance profile | Shows distribution over score thresholds |
-| Stratified bootstrap CI | Gives uncertainty over tasks/seeds |
+A strong comparison uses:
 
-### Paired Comparisons
+- same task instances;
+- same interaction budget;
+- same evaluation episodes or controlled common randomness where valid;
+- same checkpoint rule;
+- comparable hyperparameter-search budget;
+- same model size or separately reported scaling;
+- same wall-clock or accelerator budget when claiming efficiency.
 
-When comparing two algorithms, use matched evaluation settings:
+Analyze paired differences by task or scenario.
 
-- Same task suite
-- Same evaluation seeds when possible
-- Same number of episodes
-- Same checkpoint selection rule
-- Same compute budget
+### Power and precision
 
-Paired bootstrap over matched tasks and common evaluation episodes can be more informative than comparing unrelated means. Merely using the same integer training seed across two implementations does not guarantee meaningful pairing unless it creates controlled common randomness.
+Before running, specify a smallest effect of practical interest $\Delta$. Use pilot variance to estimate how many independent runs are needed for desired precision or power.
 
-### Reporting Checklist
+When compute is limited, report that the interval is too wide rather than converting uncertainty into a confident claim.
 
-Report:
+### Stratified bootstrap protocol
 
-- Training seeds
-- Evaluation episodes per seed
-- Environment versions
-- Hyperparameter search space
-- Validation vs. test split
-- Whether score is final, best, or average checkpoint
-- Smoothing window for plots
-- Individual seed curves or seed bands
-- Confidence intervals
-- Compute budget
+For task-general performance:
 
-Key papers:
+1. sample tasks with replacement;
+2. sample seed outcomes within each task;
+3. compute the aggregate;
+4. repeat many times;
+5. report percentile or bias-corrected intervals as appropriate.
 
-- Henderson et al., Deep RL That Matters, [arXiv:1709.06560](https://arxiv.org/abs/1709.06560)
-- Colas et al., How Many Random Seeds?, [arXiv:1806.08295](https://arxiv.org/abs/1806.08295)
-- Agarwal et al., Statistical Precipice, [arXiv:2108.13264](https://arxiv.org/abs/2108.13264)
-- Patterson et al., Empirical Design in RL, [arXiv:2304.01315](https://arxiv.org/abs/2304.01315)
+The exact bootstrap design should be published with code.
+
+### Learning curves
+
+Plot:
+
+- environment steps on one axis;
+- wall-clock time on another when relevant;
+- median or mean line;
+- seed uncertainty band;
+- unsmoothed summary points;
+- evaluation frequency.
+
+Avoid selecting a smoothing window that visually favors one method.
+
+### Checkpoint protocol
+
+Choose before test evaluation:
+
+- final checkpoint;
+- validation-selected checkpoint;
+- average of final checkpoints;
+- best validation checkpoint with one final blind test.
+
+Report validation and test separately.
+
+### Multiple comparisons
+
+Testing many algorithms, tasks, and metrics increases false discoveries.
+
+Mitigations include:
+
+- predeclared primary metric;
+- family-wise or false-discovery adjustment when appropriate;
+- replication on held-out tasks;
+- reporting all tested variants;
+- emphasizing effect sizes and intervals over thresholded significance.
+
+### Evaluation report template
+
+```text
+Estimand:
+Training budget:
+Independent training runs:
+Evaluation episodes per run:
+Tasks and environment versions:
+Checkpoint rule:
+Hyperparameter search budget:
+Primary metric:
+Secondary and tail metrics:
+Uncertainty method:
+Paired design:
+Raw per-seed results location:
+```
 
 ---
 
 ## 51. Reward Hacking and Goodhart Mitigations
 
-### Plain English
+### Limit optimization pressure
 
-If the true objective is $U(\tau)$ and the observed reward is:
+Use:
 
-$$R(\tau) = U(\tau) + \epsilon(\tau)$$
+- KL constraints;
+- smaller policy steps;
+- fewer best-of-$N$ candidates;
+- early stopping based on held-out quality;
+- conservative reward thresholds;
+- trust regions around validated data.
 
-then stronger optimization may select trajectories where $\epsilon(\tau)$ is unusually positive.
+This reduces how far the optimizer searches the proxy's error surface. It can also leave genuine improvements unrealized.
 
-Mitigation means limiting optimization pressure, improving reward validity, or detecting proxy exploitation.
+### Improve reward validity
 
-### Hold-Out True-Objective Evaluation
+- collect comparisons on current-policy outputs;
+- stratify labels by task and failure mode;
+- use domain experts where needed;
+- separate objective dimensions;
+- calibrate against human or oracle evaluation;
+- adversarially search for reward-model failures;
+- preserve a final held-out judge.
 
-Always maintain evaluations that are not directly optimized:
+### Reward-model ensembles
 
-- Human review
-- Hidden test cases
-- Held-out tasks
-- Alternative reward models
-- Environment variants
-- Safety-specific checks
-- Regression tests for known reward hacks
+For rewards $r_1,\ldots,r_K$,
 
-This does not solve reward hacking, but it detects some failures before deployment.
+$$
+\overline r(x,y)
+=
+\frac1K\sum_{k=1}^Kr_k(x,y),
+$$
 
-### KL Constraints in RLHF
+$$
+u_r(x,y)
+=
+\operatorname{Std}_k[r_k(x,y)].
+$$
 
-RLHF commonly uses:
+A pessimistic reward is
 
-$$\max_\theta \mathbb{E}_{y\sim\pi_\theta(\cdot|x)}[r_\phi(x,y)] - \beta D_{KL}(\pi_\theta(\cdot|x)\|\pi_{\text{ref}}(\cdot|x))$$
+$$
+\boxed{
+r_{\mathrm{pess}}(x,y)
+=
+\overline r(x,y)-\alpha\nu_r(x,y).
+}
+$$
 
-The KL penalty limits how far optimization moves away from the reference policy.
+This protects against idiosyncratic disagreement. It does not protect against a shared missing criterion.
 
-This can slow reward-model overoptimization, but it does not prove alignment with true utility.
+### Diverse ensembles
 
-Relevant papers:
+Increase error diversity through:
 
-- Ziegler et al., [arXiv:1909.08593](https://arxiv.org/abs/1909.08593)
-- Bai et al., [arXiv:2204.05862](https://arxiv.org/abs/2204.05862)
-- Gao et al., Scaling Laws for Reward Model Overoptimization, [arXiv:2210.10760](https://arxiv.org/abs/2210.10760)
+- different data resamples;
+- architectures;
+- objectives;
+- labeler groups;
+- feature subsets;
+- training seeds;
+- adversarially generated data.
 
-### Reward-Model Ensembles
+Diversity should be evaluated by error correlation, not assumed from different random initialization.
 
-Reward-model ensembles reduce idiosyncratic proxy errors:
+### Hold-out true-objective gate
 
-$$r_{\text{ens}}(x,y) = \frac{1}{K}\sum_{k=1}^K r_{\phi_k}(x,y)$$
+Use an evaluator not optimized as reward:
 
-Uncertainty can be estimated by disagreement:
+- human panel;
+- hidden tests;
+- alternative formal verifier;
+- red-team suite;
+- environment perturbation;
+- long-term outcome metric.
 
-$$u(x,y) = \operatorname{Std}_k[r_{\phi_k}(x,y)]$$
+A deployment gate can reject policies whose proxy score rises but held-out objective falls.
 
-Then optimize a pessimistic reward:
+### Multi-dimensional rewards
 
-$$r_{\text{pess}}(x,y) = r_{\text{ens}}(x,y) - \alpha u(x,y)$$
+Instead of one scalar model, predict components:
 
-Reward-model ensembles mitigate but do not eliminate reward hacking when the models share systematic errors. See Eisenstein et al., [arXiv:2312.09244](https://arxiv.org/abs/2312.09244).
+$$
+r(x,y)
+=
+\sum_jw_jr_j(x,y).
+$$
 
-### Pessimistic Reward Models
+Report each $r_j$ separately. Changing weights remains a normative choice, but factorization makes tradeoffs and failures visible.
 
-Pessimistic reward modeling tries to lower-bound reward where the model is uncertain or likely to be exploited.
+### Distribution-shift detection
 
-This is analogous to conservative Q-learning: when the estimator is unreliable, prefer pessimism.
+Measure how far optimized outputs move from reward-model training data using:
 
-Example paper: Learning a Pessimistic Reward Model in RLHF, [arXiv:2505.20556](https://arxiv.org/abs/2505.20556).
+- policy-reference KL;
+- embedding distance;
+- reward-model ensemble disagreement;
+- classifier-based density ratio;
+- labeler disagreement;
+- out-of-domain prompt slices.
 
-### Reward Tampering and Causal Design
+High distance is not proof of failure, but it signals that reward validity needs rechecking.
 
-Reward hacking can include tampering with the reward channel itself.
+### Adversarial reward-model evaluation
 
-Everitt et al. ([arXiv:1908.04734](https://arxiv.org/abs/1908.04734)) formalize reward tampering using causal influence diagrams. Amodei et al. ([arXiv:1606.06565](https://arxiv.org/abs/1606.06565)) frame reward hacking, side effects, scalable supervision, safe exploration, and distribution shift as practical AI safety problems.
+Generate candidates specifically to maximize reward-model score under constraints. Have humans or a stronger independent evaluator inspect the top-scoring samples.
 
-Teaching line:
+This tests the regime the policy optimizer will search, not only random held-out pairs.
 
-> Reward hacking is not an optimization bug. It is what optimization does when the proxy is incomplete.
+### Reward tampering
+
+An agent may influence the reward channel itself rather than merely exploit an imperfect proxy.
+
+Examples:
+
+- disabling a sensor;
+- changing a log file;
+- manipulating a judge prompt;
+- choosing which evidence the evaluator sees;
+- interfering with a human feedback process.
+
+Mitigations include:
+
+- causal separation of action and reward measurement;
+- tamper-evident logging;
+- redundant sensors;
+- restricted tool permissions;
+- independent audits;
+- approval-based channels outside agent control.
+
+### Pessimism is not a complete answer
+
+If every reward model omits the same safety dimension, low ensemble disagreement can coexist with severe error. Pessimism only helps where uncertainty estimates detect the weakness.
 
 ---
 
 ## 52. Practical Mitigation Protocol
 
-### Before Training
+## Before training
 
-Check:
+### Define the objective
 
-- Is the reward aligned with the real objective?
-- Are terminations and truncations handled correctly?
-- Are reset distributions diverse enough?
-- Is there a random baseline?
-- Is there a simple heuristic baseline?
-- Are evaluation seeds separated from training seeds?
-- Is the logging sufficient to diagnose failure?
+- What behavior is desired?
+- What scalar or vector reward is implemented?
+- Which objective dimensions are held out from optimization?
+- What is the deployment distribution?
 
-### During Training
+### Validate the environment
+
+- terminal versus truncation;
+- reward sign and scale;
+- reset distribution;
+- action bounds;
+- random and scripted baselines;
+- hidden state and observability.
+
+### Define the scientific claim
+
+- sample efficiency;
+- final performance;
+- robustness;
+- compute efficiency;
+- safety;
+- generalization.
+
+Each claim requires a matching budget and evaluation design.
+
+### Pre-register the diagnosis
+
+Write:
+
+```text
+Observed symptom:
+Primary causal hypothesis:
+Mechanism:
+Diagnostic metric:
+Falsifying result:
+First ablation:
+Budget to hold fixed:
+```
+
+## During training
+
+### Data
 
 Log:
 
-| Quantity | Failure detected |
-|----------|------------------|
-| Reward mean and distribution | Sparse success, heavy tails |
-| Episode length | Termination hacks |
-| Policy entropy | Premature collapse |
-| Approx KL | Policy drift |
-| PPO clip fraction | Surrogate saturation |
-| Ratio p95/p99 | Heavy-tailed updates |
-| Advantage percentiles | Outlier-driven gradients |
-| Value vs. return | Critic bias |
-| TD error distribution | Bad bootstrapping |
-| Replay age | Stale data |
-| OPE ESS | Weight degeneracy |
+- state and action coverage;
+- success counts;
+- replay age;
+- policy versions;
+- environment or prompt strata.
 
-### After Training
+### Policy
+
+Log:
+
+- entropy or action standard deviation;
+- KL;
+- ratio tails;
+- clip fraction;
+- gradient norm;
+- update-to-data ratio.
+
+### Critic
+
+Log:
+
+- value versus return;
+- TD-error quantiles;
+- error by timestep and data density;
+- critic disagreement;
+- target drift.
+
+### Reward or model
+
+Log:
+
+- component rewards;
+- evaluator disagreement;
+- predicted-versus-realized plan return;
+- model rollout error by horizon;
+- held-out objective checks.
+
+### Stop conditions
+
+Predefine conditions such as:
+
+- KL exceeds threshold repeatedly;
+- NaNs or invalid actions;
+- held-out safety regression;
+- reward rises while true objective falls;
+- model prediction gap exceeds limit;
+- evaluation interval rules out practical improvement.
+
+## After training
 
 Evaluate:
 
-- Multiple seeds
-- Multiple episodes per seed
-- Held-out task variants
-- Robust aggregate metrics
-- Worst-case or lower-tail performance
-- Human/true-objective checks for proxy rewards
-- Ablations of major stabilizers
+- independent seeds;
+- enough episodes per seed;
+- fixed and shifted environments;
+- per-task and aggregate metrics;
+- lower-tail performance;
+- final and selected checkpoint according to protocol;
+- compute and data budget;
+- held-out reward-hacking tests;
+- ablations of major mitigations.
 
-### What To Do When Things Break
+### Symptom triage table
 
-| Symptom | Hypothesis to test | First diagnostic ablation |
-|---------|--------------------|---------------------------|
-| Reward jumps then crashes | PPO batch overfit or KL spike | Log KL by epoch; rerun with lower LR/fewer epochs |
-| Entropy collapses early | Effective support loss | Compare entropy schedules and action distributions |
-| Critic loss low but return bad | Biased targets or reward bug | Compare values to returns; audit termination/truncation |
-| OPE estimate has huge CI | Weight degeneracy | Inspect ESS/weights; compare WIS, DR, and FQE |
-| Offline actor chooses strange actions | Support mismatch | Plot dataset coverage; add a behavior constraint |
-| One seed works | High run-to-run variance | Add independent runs and inspect exploration histories |
-| Reward improves but behavior worsens | Goodharting | Evaluate held-out true-objective checks before changing training |
+| Symptom | Hypothesis | First ablation | Metric to watch |
+|---|---|---|---|
+| reward jumps then crashes | stale PPO batch | fewer epochs or KL stop | KL by epoch, clip fraction |
+| entropy collapses | support loss | larger entropy coefficient | action spread, recovery |
+| critic loss low, return poor | biased targets | Monte Carlo comparison | value-return gap |
+| Q high on strange actions | support mismatch | behavior constraint | action density, real return |
+| OPE interval huge | weight collapse | closer target or FQE | ESS, interval width |
+| one seed works | rare exploration | more actors and seeds | success-count distribution |
+| model plan score high, real score low | model exploitation | shorter horizon | predicted-real gap |
+| reward improves, human quality falls | Goodharting | KL limit and fresh labels | held-out quality |
+
+### Change one causal mechanism at a time
+
+Avoid simultaneously changing learning rate, architecture, reward, batch size, and entropy. Such a run may improve, but it does not identify why.
+
+Use factorial or sequential ablations where feasible.
 
 ---
 
 ## 53. Open Problems
 
-### PPO Is Still Under-Theorized
+### Simple policy optimization with stronger guarantees
 
-TRPO has a cleaner trust-region motivation. PPO is simpler and widely used, but clipping does not enforce a true global trust region.
-
-Open question:
-
-> Can we get PPO-level simplicity with stronger finite-sample policy-drift guarantees?
-
-### Advantage Normalization Is Useful but Murky
-
-State-only baselines have a clean unbiasedness proof. Batch advantage normalization changes scale and sometimes signs relative to the batch mean.
+PPO is easy to implement but its clipping is not a global trust region.
 
 Open question:
 
-> How exactly does advantage normalization interact with clipping, entropy, Adam, minibatch reuse, and nonstationary rewards?
+> Can a first-order method retain PPO's systems simplicity while providing useful finite-sample policy-drift guarantees under function approximation?
 
-### Offline RL Pessimism Is Hard to Calibrate
+### Advantage normalization theory
 
-Too little pessimism lets the actor exploit extrapolation error. Too much pessimism prevents improvement.
+Batch standardization interacts with:
 
-Open question:
-
-> How do we set conservatism automatically from data coverage and uncertainty?
-
-### Reward-Model Mitigation Is Incomplete
-
-KL penalties, reward-model ensembles, and pessimistic rewards reduce some Goodhart pressure. They do not fix systematic missing dimensions in the reward.
-
-Open question:
-
-> How can we tell whether reward-model uncertainty reflects true objective uncertainty rather than shared blind spots?
-
-### Evaluation Remains Expensive
-
-The field knows better evaluation protocols, but compute pressure pushes papers toward too few seeds and too many noisy benchmark claims.
+- clipping;
+- minibatch reuse;
+- Adam;
+- entropy;
+- multi-task reward scale;
+- group-relative estimators.
 
 Open question:
 
-> How do we design affordable evaluation protocols with enough statistical power for modern RL?
+> What objective is effectively optimized under common normalization and sampling conventions?
+
+### Calibrated pessimism
+
+Too little pessimism permits extrapolation exploitation. Too much blocks improvement.
+
+Open question:
+
+> Can conservatism be set from validated coverage and uncertainty rather than a global tuned coefficient?
+
+### Reliable uncertainty under shared models
+
+Deep ensembles can agree because they share data and inductive bias.
+
+Open question:
+
+> How can critic, world-model, or reward-model uncertainty be stress-tested against shared blind spots?
+
+### Long-horizon OPE
+
+Trajectory ratios collapse and learned models accumulate error.
+
+Open question:
+
+> Which combinations of partial observability, missing rewards, policy shift, and weak coverage still permit useful partial identification?
+
+### Affordable evaluation
+
+Modern runs are expensive, but few seeds produce weak evidence.
+
+Open question:
+
+> How can adaptive experiment design allocate compute across seeds, tasks, checkpoints, and episodes while preserving valid uncertainty?
+
+### Reward validity under optimization
+
+Static reward-model validation does not measure policy-induced shift.
+
+Open question:
+
+> Can evaluators expose when optimization has entered a regime where their scores are no longer causally connected to intended quality?
+
+### Multi-turn credit assignment
+
+Agent rewards may arrive after thousands of tokens and many tool calls.
+
+Open question:
+
+> Can trajectory-level success be decomposed into robust, non-gameable intermediate feedback without changing the optimal strategy?
 
 ---
 
 ## 54. Intuition Summary
 
-| Mitigation | Core intuition |
-|------------|----------------|
-| More independent actors | Reduce temporal correlation and improve diversity |
-| Robust metrics | Avoid overclaiming from noisy seeds/tasks |
-| Double critics | Reduce max-over-noise bias |
-| Target networks | Slow the moving-target problem |
-| Ensembles | Detect and reduce critic hallucination |
-| Offline pessimism | Avoid unsupported action extrapolation |
-| Weighted IS | Reduce variance at the cost of finite-sample bias |
-| Doubly robust OPE | Use models as control variates for off-policy estimates |
-| GAE | Tune trust in critic vs. sampled rewards |
-| Retrace/V-trace | Reuse off-policy data with truncated corrections |
-| KL constraints | Limit policy drift from the data distribution |
-| Entropy | Preserve action support and exploration |
-| PPO early stopping | Detect when minibatch reuse has gone too far |
-| Reward-model ensembles | Reduce idiosyncratic proxy errors |
-| Hold-out evaluation | Catch optimization of the wrong objective |
+| Mitigation | Core intuition | Cost to remember |
+|---|---|---|
+| independent actors | collect genuinely different experience | shared environment biases remain |
+| robust metrics | reduce domination by outliers | still report tails and per-task results |
+| Double Q | do not select and evaluate with the same noise | residual correlation and pessimism |
+| target network | slow the moving target | staleness |
+| critic ensemble | expose model-specific disagreement | shared blind spots |
+| longer returns | rely less on critic | more reward variance |
+| WIS | prevent raw scale of a few weights from dominating | finite-sample bias |
+| doubly robust OPE | use a model as a control variate plus correction | model and weights can both fail |
+| FQE | replace horizon products with value regression | coverage and approximation bias |
+| GAE | tune critic trust and credit horizon | no universal $\lambda$ |
+| Retrace/V-trace | truncate off-policy corrections | controlled bias |
+| trust region or KL stop | do not outrun rollout evidence | smaller updates |
+| entropy | keep alternatives alive | slower exploitation |
+| replay age control | reduce policy mismatch | less data reuse |
+| pessimistic offline RL | distrust unsupported actions | over-conservatism |
+| paired evaluation | remove shared task noise | requires genuine matching |
+| reward ensemble | reduce idiosyncratic proxy errors | common missing criteria remain |
+| held-out objective | detect optimization of the wrong thing | can itself become overused |
 
-### Final Mental Model
+### Final mental model
 
-Part IX asked:
+A trustworthy RL update combines four controls:
 
-> What goes wrong statistically in RL?
+$$
+\boxed{
+\text{trustworthy update}
+\approx
+\text{variance control}
++
+\text{coverage control}
++
+\text{critic/reward error control}
++
+\text{honest evaluation}.
+}
+$$
 
-Part X answers:
+No term can be omitted safely in a difficult problem.
 
-> Make the estimator less noisy, keep the policy near supported data, prevent the actor from exploiting critic/reward errors, and evaluate with enough uncertainty accounting to know whether the method really improved.
-
-No mitigation is free. Good RL practice is choosing which bias-variance-distribution-shift tradeoff is least dangerous for the task.
-
----
-
-## Knowledge check and exercises
-
-1. For weighted IS, identify the source of finite-sample bias and the variance it trades away.
-2. Explain why two critics with identical data and optimization may underestimate ensemble uncertainty.
-3. Design a paired, budget-matched comparison of PPO with and without target-KL early stopping.
-4. **Implementation:** take one failure from Part IX, pre-register a diagnosis, a primary metric, a falsifying ablation, and the seed/task-level uncertainty calculation before rerunning it.
-
-## Key References
-
-### Evaluation and Statistics
-
-- Henderson et al., **Deep Reinforcement Learning that Matters**, [arXiv:1709.06560](https://arxiv.org/abs/1709.06560)
-- Colas et al., **How Many Random Seeds? Statistical Power Analysis in Deep RL Experiments**, [arXiv:1806.08295](https://arxiv.org/abs/1806.08295)
-- Agarwal et al., **Deep Reinforcement Learning at the Edge of the Statistical Precipice**, [arXiv:2108.13264](https://arxiv.org/abs/2108.13264)
-- Patterson et al., **Empirical Design in Reinforcement Learning**, [arXiv:2304.01315](https://arxiv.org/abs/2304.01315)
-- Islam et al., **Reproducibility of Benchmarked Deep RL Tasks for Continuous Control**, [arXiv:1708.04133](https://arxiv.org/abs/1708.04133)
-
-### Finite Samples, Exploration, and Distributed RL
-
-- Mnih et al., **Asynchronous Methods for Deep Reinforcement Learning**, [arXiv:1602.01783](https://arxiv.org/abs/1602.01783)
-- Espeholt et al., **IMPALA**, [arXiv:1802.01561](https://arxiv.org/abs/1802.01561)
-- Bhandari et al., **A Finite Time Analysis of TD Learning with Linear Function Approximation**, [arXiv:1806.02450](https://arxiv.org/abs/1806.02450)
-- Dann and Brunskill, **Sample Complexity of Episodic Fixed-Horizon RL**, [arXiv:1510.08906](https://arxiv.org/abs/1510.08906)
-- Andrychowicz et al., **Hindsight Experience Replay**, [arXiv:1707.01495](https://arxiv.org/abs/1707.01495)
-- Pathak et al., **Curiosity-driven Exploration by Self-supervised Prediction**, [arXiv:1705.05363](https://arxiv.org/abs/1705.05363)
-- Osband et al., **Deep Exploration via Bootstrapped DQN**, [arXiv:1602.04621](https://arxiv.org/abs/1602.04621)
-
-### Critic Error, Replay, and Offline RL
-
-- Mnih et al., **Playing Atari with Deep Reinforcement Learning**, [arXiv:1312.5602](https://arxiv.org/abs/1312.5602)
-- van Hasselt et al., **Deep Reinforcement Learning with Double Q-learning**, [arXiv:1509.06461](https://arxiv.org/abs/1509.06461)
-- Lillicrap et al., **Continuous Control with Deep Reinforcement Learning**, [arXiv:1509.02971](https://arxiv.org/abs/1509.02971)
-- Schaul et al., **Prioritized Experience Replay**, [arXiv:1511.05952](https://arxiv.org/abs/1511.05952)
-- Fujimoto et al., **Addressing Function Approximation Error in Actor-Critic Methods**, [arXiv:1802.09477](https://arxiv.org/abs/1802.09477)
-- Kuznetsov et al., **Truncated Quantile Critics**, [arXiv:2005.04269](https://arxiv.org/abs/2005.04269)
-- Chen et al., **Randomized Ensembled Double Q-Learning**, [arXiv:2101.05982](https://arxiv.org/abs/2101.05982)
-- Fujimoto et al., **Off-Policy Deep RL without Exploration / BCQ**, [arXiv:1812.02900](https://arxiv.org/abs/1812.02900)
-- Kumar et al., **BEAR**, [arXiv:1906.00949](https://arxiv.org/abs/1906.00949)
-- Kumar et al., **Conservative Q-Learning**, [arXiv:2006.04779](https://arxiv.org/abs/2006.04779)
-- Fujimoto and Gu, **TD3+BC**, [arXiv:2106.06860](https://arxiv.org/abs/2106.06860)
-- Kostrikov et al., **Implicit Q-Learning**, [arXiv:2110.06169](https://arxiv.org/abs/2110.06169)
-- Laroche et al., **Safe Policy Improvement with Baseline Bootstrapping**, [arXiv:1712.06924](https://arxiv.org/abs/1712.06924)
-
-### Off-Policy Evaluation
-
-- Jiang and Li, **Doubly Robust Off-policy Value Evaluation**, [arXiv:1511.03722](https://arxiv.org/abs/1511.03722)
-- Thomas and Brunskill, **Data-Efficient Off-Policy Policy Evaluation**, [arXiv:1604.00923](https://arxiv.org/abs/1604.00923)
-- Munos et al., **Safe and Efficient Off-Policy Reinforcement Learning / Retrace**, [arXiv:1606.02647](https://arxiv.org/abs/1606.02647)
-- Wang et al., **Sample Efficient Actor-Critic with Experience Replay / ACER**, [arXiv:1611.01224](https://arxiv.org/abs/1611.01224)
-- Xie et al., **Marginalized Importance Sampling**, [arXiv:1906.03393](https://arxiv.org/abs/1906.03393)
-- Nachum et al., **DualDICE**, [arXiv:1906.04733](https://arxiv.org/abs/1906.04733)
-- Zhang et al., **GenDICE**, [arXiv:2002.09072](https://arxiv.org/abs/2002.09072)
-- Dai et al., **CoinDICE**, [arXiv:2010.11652](https://arxiv.org/abs/2010.11652)
-- Duan and Wang, **Minimax-Optimal OPE with Linear Function Approximation**, [arXiv:2002.09516](https://arxiv.org/abs/2002.09516)
-
-### Policy Gradients and Trust Regions
-
-- Schulman et al., **Generalized Advantage Estimation**, [arXiv:1506.02438](https://arxiv.org/abs/1506.02438)
-- Schulman et al., **Trust Region Policy Optimization**, [arXiv:1502.05477](https://arxiv.org/abs/1502.05477)
-- Schulman et al., **Proximal Policy Optimization Algorithms**, [arXiv:1707.06347](https://arxiv.org/abs/1707.06347)
-- Gu et al., **Q-Prop**, [arXiv:1611.02247](https://arxiv.org/abs/1611.02247)
-- Wu et al., **Action-Dependent Factorized Baselines**, [arXiv:1803.07246](https://arxiv.org/abs/1803.07246)
-- Papini et al., **Stochastic Variance-Reduced Policy Gradient**, [arXiv:1806.05618](https://arxiv.org/abs/1806.05618)
-- Haarnoja et al., **Soft Actor-Critic**, [arXiv:1801.01290](https://arxiv.org/abs/1801.01290)
-- Haarnoja et al., **Soft Actor-Critic Algorithms and Applications**, [arXiv:1812.05905](https://arxiv.org/abs/1812.05905)
-- Abdolmaleki et al., **Maximum a Posteriori Policy Optimisation**, [arXiv:1806.06920](https://arxiv.org/abs/1806.06920)
-
-### PPO and Implementation Studies
-
-- Wang et al., **Truly Proximal Policy Optimization**, [arXiv:1903.07940](https://arxiv.org/abs/1903.07940)
-- Engstrom et al., **Implementation Matters in Deep Policy Gradients**, [arXiv:2005.12729](https://arxiv.org/abs/2005.12729)
-- Andrychowicz et al., **What Matters In On-Policy Reinforcement Learning?**, [arXiv:2006.05990](https://arxiv.org/abs/2006.05990)
-- Hsu et al., **Revisiting Design Choices in PPO**, [arXiv:2009.10897](https://arxiv.org/abs/2009.10897)
-- Cobbe et al., **Phasic Policy Gradient**, [arXiv:2009.04416](https://arxiv.org/abs/2009.04416)
-- Zheng et al., **Secrets of RLHF in Large Language Models Part I: PPO**, [arXiv:2307.04964](https://arxiv.org/abs/2307.04964)
-- Huang et al., **The N+ Implementation Details of RLHF with PPO**, [arXiv:2403.17031](https://arxiv.org/abs/2403.17031)
-
-### Reward Hacking and Reward Models
-
-- Amodei et al., **Concrete Problems in AI Safety**, [arXiv:1606.06565](https://arxiv.org/abs/1606.06565)
-- Everitt et al., **Reward Tampering Problems and Solutions in RL**, [arXiv:1908.04734](https://arxiv.org/abs/1908.04734)
-- Ziegler et al., **Fine-Tuning Language Models from Human Preferences**, [arXiv:1909.08593](https://arxiv.org/abs/1909.08593)
-- Bai et al., **Training a Helpful and Harmless Assistant with RLHF**, [arXiv:2204.05862](https://arxiv.org/abs/2204.05862)
-- Gao et al., **Scaling Laws for Reward Model Overoptimization**, [arXiv:2210.10760](https://arxiv.org/abs/2210.10760)
-- Eisenstein et al., **Reward Model Ensembles Mitigate but do not Eliminate Reward Hacking**, [arXiv:2312.09244](https://arxiv.org/abs/2312.09244)
-- Rafailov et al., **Scaling Laws for Reward Model Overoptimization in Direct Alignment Algorithms**, [arXiv:2406.02900](https://arxiv.org/abs/2406.02900)
-- Xu et al., **Learning a Pessimistic Reward Model in RLHF**, [arXiv:2505.20556](https://arxiv.org/abs/2505.20556)
+The correct mitigation is not the one with the most sophisticated name. It is the one whose mechanism matches the diagnosed failure, whose new cost is measured, and whose effect survives a falsifying ablation.
 
 ---
 
-*Next: Part XI — RL Research Open Problems from the 2026 Paper Landscape (ICML 2026 signals, NeurIPS 2026 caveats, and project ideas around robust rewards, tool-use RL, RLVR efficiency, OPE, MARL, and scalable critics)*
+## Knowledge check
+
+1. For each of bootstrapping, clipping, entropy, and pessimism, state the error it reduces and the cost it introduces.
+2. Derive the Double-DQN target and identify the selection and evaluation networks.
+3. Explain why the minimum of two critics can trade overestimation for underestimation.
+4. Derive the sequential doubly robust estimator from a model baseline plus weighted TD residuals.
+5. Compare FQE with trajectory importance sampling.
+6. Explain why an arbitrary action-dependent baseline biases a policy gradient.
+7. State the roles of $\rho_t$ and $c_t$ in V-trace.
+8. Design a budget-matched comparison of PPO with and without target-KL early stopping.
+9. Explain why a larger replay buffer can both help and hurt.
+10. Distinguish evaluation episodes from independent training seeds.
+11. Give an example where a reward-model ensemble has low disagreement but is jointly wrong.
+12. Write a pre-registered falsification test for one failure observed in an earlier lab.
+
+## Exercises
+
+### 1. Mitigation matrix
+
+Choose one unstable training run. Build a table with:
+
+- symptom;
+- primary hypothesis;
+- candidate mitigation;
+- expected diagnostic movement;
+- new bias or cost;
+- falsifying outcome.
+
+Run only the first diagnostic ablation before changing the full system.
+
+### 2. Double-estimator experiment
+
+Construct noisy Q estimates with known true values. Compare:
+
+- single max;
+- Double-Q selection/evaluation;
+- minimum of two critics;
+- mean of an ensemble;
+- lower-confidence estimate.
+
+Measure over- and underestimation as noise correlation changes.
+
+### 3. OPE estimator comparison
+
+On a small environment with known target value, compare:
+
+- ordinary IS;
+- WIS;
+- per-decision IS;
+- doubly robust;
+- FQE.
+
+Sweep target-policy distance and horizon. Report bias, variance, MSE, ESS, and interval coverage.
+
+### 4. GAE, Retrace, and V-trace implementation
+
+Generate trajectories with controlled policy lag. Implement all three estimators where applicable. Measure target error and variance as clipping thresholds and $\lambda$ vary.
+
+### 5. PPO protocol ablation
+
+Under matched environment interactions and optimizer steps, compare:
+
+- baseline PPO;
+- target-KL early stopping;
+- fewer epochs;
+- separate actor and critic;
+- altered entropy schedule.
+
+Use multiple seeds and report KL, clip fraction, critic calibration, and final return.
+
+### 6. Replay-age experiment
+
+Tag every replay sample with policy age. Train critics on:
+
+- all data;
+- recent data only;
+- stratified fresh/old data;
+- age-weighted data.
+
+Measure value error and policy performance by state-action support.
+
+### 7. Reward-hacking defense stack
+
+Create a toy reward model with a known blind spot. Compare:
+
+- unconstrained optimization;
+- KL constraint;
+- reward ensemble;
+- pessimistic ensemble reward;
+- held-out objective gate;
+- fresh preference data.
+
+Show which defenses detect idiosyncratic error and which fail on shared misspecification.
+
+### 8. Evaluation pre-registration
+
+Before rerunning an experiment, write:
+
+- primary estimand;
+- smallest meaningful effect;
+- seed count;
+- episodes per seed;
+- checkpoint rule;
+- paired design;
+- aggregate metric;
+- interval method;
+- stopping rule.
+
+Compare the pre-registered conclusion with what would have been claimed from the single best curve.
+
+## Primary readings
+
+### Evaluation and statistical design
+
+- Henderson et al. (2018), **Deep Reinforcement Learning that Matters**.
+- Colas et al. (2019), **How Many Random Seeds?**
+- Agarwal et al. (2021), **Deep Reinforcement Learning at the Edge of the Statistical Precipice**.
+- Patterson et al. (2023), **Empirical Design in Reinforcement Learning**.
+
+### Critic error and offline RL
+
+- van Hasselt et al. (2016), **Deep Reinforcement Learning with Double Q-Learning**.
+- Fujimoto, van Hoof, and Meger (2018), **Addressing Function Approximation Error in Actor-Critic Methods**.
+- Kumar et al. (2020), **Conservative Q-Learning**.
+- Kostrikov, Nair, and Levine (2022), **Implicit Q-Learning**.
+- Chen et al. (2021), **Randomized Ensembled Double Q-Learning**.
+
+### Off-policy evaluation
+
+- Jiang and Li (2016), **Doubly Robust Off-Policy Value Evaluation**.
+- Thomas and Brunskill (2016), **Data-Efficient Off-Policy Policy Evaluation**.
+- Munos et al. (2016), **Safe and Efficient Off-Policy Reinforcement Learning**.
+- Espeholt et al. (2018), **IMPALA**.
+- Nachum et al. (2019), **DualDICE**.
+
+### Policy optimization
+
+- Schulman et al. (2015), **Trust Region Policy Optimization**.
+- Schulman et al. (2016), **Generalized Advantage Estimation**.
+- Schulman et al. (2017), **Proximal Policy Optimization Algorithms**.
+- Abdolmaleki et al. (2018), **Maximum a Posteriori Policy Optimisation**.
+- Cobbe et al. (2021), **Phasic Policy Gradient**.
+
+### Reward hacking
+
+- Amodei et al. (2016), **Concrete Problems in AI Safety**.
+- Everitt et al. (2019), **Reward Tampering Problems and Solutions in Reinforcement Learning**.
+- Gao et al. (2022), **Scaling Laws for Reward Model Overoptimization**.
+- Eisenstein et al. (2023), **Reward Model Ensembles Mitigate but Do Not Eliminate Reward Hacking**.
+
+---
+
+*End of the core rewritten course sequence.*

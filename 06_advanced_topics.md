@@ -1,452 +1,1570 @@
-# Part VI: Advanced Topics
-
----
+# Part VI — Advanced Topics
 
 ## Learning objectives and scope
 
-This chapter is a **survey**, not a claim of mastery over six research areas. By the end, you should be able to identify each area's problem formulation, central statistical obstacle, representative methods, and the assumptions that make those methods plausible.
+This chapter is a structured survey of six major research areas. It is not a substitute for a specialized course in any one of them.
 
-**Prerequisites:** Parts I–V. Follow the primary readings at the end before using any one method in research.
+By the end, you should be able to:
+
+- state the formal problem each area is trying to solve;
+- identify the central statistical or computational obstacle;
+- derive the core equations behind representative methods;
+- distinguish a reusable principle from an algorithm-specific heuristic;
+- identify the assumptions that make a method plausible;
+- design a stress test that could reveal when the method fails.
+
+### Prerequisites
+
+Parts I–V, especially Bellman equations, policy gradients, function approximation, support mismatch, and model error.
+
+---
 
 ## 12. Exploration Strategies
 
-### Plain English
+### Intuition first: information has long-term value
 
-Exploration is RL's chicken-and-egg problem: you need to explore to find good rewards, but you need rewards to know where to explore. Simple strategies like ε-greedy explore uniformly at random — they have no notion of *where* uncertainty lies. Advanced exploration methods direct the agent toward informative states.
+An agent must sometimes choose an action that looks worse under its current estimates because the action may reveal information that improves future decisions.
 
-### ε-greedy, Boltzmann, UCB
+This is the exploration-exploitation dilemma:
 
-**ε-greedy:** With probability ε, take a random action. Simple but undirected — explores everywhere equally regardless of uncertainty.
+- **exploitation:** choose the action currently believed to be best;
+- **exploration:** choose an action partly because of what it may teach us.
 
-**Boltzmann (softmax) exploration:**
+Random exploration is often enough in small problems. In long-horizon tasks, however, useful discoveries may require a coordinated sequence of actions. Independent random deviations at each step can destroy that coordination.
 
-$$\pi(a|s) = \frac{\exp(Q(s,a)/\tau)}{\sum_{a'}\exp(Q(s,a')/\tau)}$$
+### Bandit baseline: $\varepsilon$-greedy
 
-Temperature τ controls exploration: high τ approaches uniform and low τ approaches greedy behavior. It uses relative value estimates, but it is sensitive to their scale and is not uniformly more principled than ε-greedy.
+With probability $1-\varepsilon$, choose a greedy action. With probability $\varepsilon$, choose from an exploration distribution, often uniform:
 
-**Upper Confidence Bound (UCB):**
+$$
+A_t=
+\begin{cases}
+\arg\max_a Q_t(a), & \text{with probability }1-\varepsilon,\\
+\text{random action}, & \text{with probability }\varepsilon.
+\end{cases}
+$$
 
-$$A_t = \arg\max_a \left[ Q(s,a) + c \sqrt{\frac{\ln t}{N(s,a)}} \right]$$
+Advantages:
 
-Optimism in the face of uncertainty: prefer actions that are either good (high Q) or uncertain (low visit count). Classical UCB has regret guarantees in bandits; inserting state-action counts into a general MDP is a heuristic unless the corresponding exploration analysis is supplied.
+- simple;
+- robust to reward-scale changes;
+- ensures persistent action coverage when $\varepsilon>0$.
 
-![ε-greedy explores all non-greedy actions uniformly, Boltzmann scales exploration by value via temperature τ, and UCB adds an optimism bonus that shrinks as an action is visited more.](figures/06_exploration_strategies.png)
+Limitations:
 
-### Intrinsic Motivation / Curiosity
+- all non-greedy actions are explored without regard to uncertainty;
+- one-step randomization is weak for temporally extended exploration;
+- constant $\varepsilon$ prevents convergence to a deterministic greedy policy;
+- rapidly decaying $\varepsilon$ can freeze an early mistake.
 
-Add a **bonus reward** for visiting novel or surprising states:
+### Boltzmann exploration
 
-$$r_t^{total} = r_t^{extrinsic} + \beta \cdot r_t^{intrinsic}$$
+A softmax policy based on action values is
 
-**Prediction error as curiosity (ICM — Pathak et al., 2017):**
+$$
+\pi_\tau(a\mid s)
+=
+\frac{\exp(Q(s,a)/\tau)}
+{\sum_{a'}\exp(Q(s,a')/\tau)}.
+$$
 
-Train a forward model $\hat{\phi}_{t+1} = f(\phi_t, a_t)$ in a learned feature space. The intrinsic reward is the prediction error:
+The temperature $\tau>0$ controls spread:
 
-$$r_t^{intrinsic} = \| \hat{\phi}_{t+1} - \phi_{t+1} \|^2$$
+- $\tau\to0$: nearly greedy;
+- $\tau\to\infty$: nearly uniform.
 
-States where the model is wrong are "surprising" → worth exploring. The feature space (trained via an inverse model) filters out unpredictable but irrelevant noise (e.g., leaves blowing in the wind).
+Boltzmann exploration uses relative value estimates, but its behavior changes if rewards are rescaled. It is not automatically uncertainty-aware: a high estimated value may reflect confidence or estimation error.
 
-### Count-Based Exploration
+### Upper confidence bounds in bandits
 
-In tabular settings: $r^+ = \frac{1}{\sqrt{N(s)}}$ — bonus inversely proportional to visit count.
+For a stationary stochastic bandit, UCB1 chooses
 
-For large state spaces, use **pseudo-counts** from a density model $\rho$:
+$$
+A_t
+=
+\arg\max_a
+\left[
+\widehat\mu_t(a)
++
+\sqrt{\frac{2\log t}{N_t(a)}}
+\right].
+$$
 
-$$\hat{N}(s) = \frac{\rho(s)(1-\rho'(s))}{\rho'(s) - \rho(s)}$$
+The first term exploits estimated reward. The second is an optimism bonus that shrinks as the action is sampled.
 
-where $\rho'$ is the density after observing $s$ one more time.
+Under the bandit assumptions, UCB obtains logarithmic expected regret in time for suboptimal arms.
 
-### Random Network Distillation (RND)
+> [!WARNING]
+> Replacing $N_t(a)$ with $N_t(s,a)$ inside a large MDP does not automatically inherit the bandit guarantee. State visitation depends on earlier actions, transition uncertainty matters, and many states may never be revisited.
 
-Two networks:
-- **Fixed random network** $f(s)$: random weights, never trained
-- **Predictor network** $\hat{f}(s; \theta)$: trained to match the fixed network
+### Optimism in an MDP
 
-Intrinsic reward: $r_t^{intrinsic} = \| \hat{f}(s_t) - f(s_t) \|^2$
+The reusable principle is:
 
-States visited many times → predictor has learned them → low error → low bonus. Novel states → predictor hasn't learned them → high error → high bonus.
+> Construct a plausible optimistic model or value estimate, then act as if the optimistic possibility were true.
 
-Compared with action-conditioned prediction error, RND removes one route to the “noisy TV” failure. It does not eliminate the problem: stochastic or continually changing observations can remain difficult for the predictor and keep producing intrinsic reward.
+A schematic optimistic action value is
 
-![RND derives intrinsic reward from the error between a frozen random target network and a trained predictor: novel states yield high error (big bonus), familiar states yield low error (no bonus).](figures/06_intrinsic_motivation.png)
+$$
+Q^+(s,a)
+=
+\widehat Q(s,a)+b(s,a),
+$$
 
-### Go-Explore (Ecoffet et al., 2019)
+where $b(s,a)$ is large when uncertainty is high.
 
-For hard exploration problems (Montezuma's Revenge, Pitfall):
+In tabular finite-horizon RL, theoretically grounded bonuses depend on visit counts, horizon, confidence level, and propagated transition uncertainty. In deep RL, bonuses are usually learned heuristics rather than exact confidence bounds.
 
-1. **Explore phase:** Maintain an archive of interesting states. Repeatedly: go back to a state (via reset or goal-conditioned policy), then explore from there.
-2. **Robustify phase:** Distill discovered trajectories into a robust policy via imitation learning.
+### Count-based exploration
 
-Key insight: *detachment* (exploring far from archive) and *derailment* (exploring near archive but taking different actions) require different solutions. Go-Explore separates finding solutions from learning to execute them reliably.
+In a tabular state space, a common intrinsic bonus is
+
+$$
+r_t^{\mathrm{count}}
+=
+\frac{\beta}{\sqrt{N(S_t)}}
+$$
+
+or
+
+$$
+r_t^{\mathrm{count}}
+=
+\frac{\beta}{\sqrt{N(S_t,A_t)}}.
+$$
+
+The bonus is large for rare states or actions and decays with visitation.
+
+#### Pseudo-counts
+
+For high-dimensional observations, exact equality is unhelpful. A density model $\rho$ can define a pseudo-count. Let
+
+- $\rho(s)$ be the density before updating on $s$;
+- $\rho'(s)$ be the density after one additional update on $s$.
+
+Matching this change to a tabular count yields
+
+$$
+\widehat N(s)
+=
+\frac{\rho(s)\bigl(1-\rho'(s)\bigr)}
+{\rho'(s)-\rho(s)}.
+$$
+
+A useful density model must improve its assigned probability when observing a state. If the model generalizes poorly or forgets, the pseudo-count can cease to behave like novelty.
+
+### Prediction-error curiosity
+
+Intrinsic motivation adds a learned reward:
+
+$$
+r_t^{\mathrm{total}}
+=
+r_t^{\mathrm{external}}
++
+\beta r_t^{\mathrm{intrinsic}}.
+$$
+
+A forward-model bonus is
+
+$$
+r_t^{\mathrm{intrinsic}}
+=
+\left\|
+\widehat\phi_{t+1}-\phi(S_{t+1})
+\right\|^2,
+$$
+
+where
+
+$$
+\widehat\phi_{t+1}=f_\psi(\phi(S_t),A_t).
+$$
+
+Large prediction error is treated as novelty.
+
+### Intrinsic Curiosity Module
+
+ICM learns a feature representation using an inverse model:
+
+$$
+\widehat A_t
+=g_\eta(\phi(S_t),\phi(S_{t+1})).
+$$
+
+The forward model predicts the next feature from the current feature and action. The inverse-model objective encourages features that retain action-relevant information while discarding some uncontrollable observation noise.
+
+This reduces, but does not eliminate, the **noisy-TV problem**: an agent may seek stochastic observations that remain unpredictable but are not useful.
+
+### Random Network Distillation
+
+RND uses:
+
+- a fixed random target network $f$;
+- a trainable predictor $g_\psi$.
+
+The intrinsic reward is
+
+$$
+r_t^{\mathrm{RND}}
+=
+\left\|
+g_\psi(S_t)-f(S_t)
+\right\|^2.
+$$
+
+Familiar states become easier to predict. Novel states retain higher error.
+
+RND avoids learning an action-conditioned forward model, but its bonus can still be distorted by:
+
+- stochastic observations;
+- nonstationary preprocessing;
+- catastrophic forgetting;
+- uneven predictor capacity;
+- reward normalization choices.
+
+### Information-gain exploration
+
+A more explicitly Bayesian objective rewards reduction in uncertainty about latent environment parameters $\Theta$:
+
+$$
+r_t^{\mathrm{IG}}
+=
+D_{\mathrm{KL}}
+\left(
+ p(\Theta\mid\mathcal D_{t+1})
+\,\|\,
+ p(\Theta\mid\mathcal D_t)
+\right).
+$$
+
+The expected information gain of an action is
+
+$$
+\mathbb E_{S_{t+1}}
+\left[
+D_{\mathrm{KL}}
+\left(
+ p(\Theta\mid\mathcal D_t,S_{t+1})
+\,\|\,
+ p(\Theta\mid\mathcal D_t)
+\right)
+\right].
+$$
+
+This targets learnable uncertainty rather than raw surprise. Exact Bayesian inference is usually intractable in deep RL, so practical methods approximate the posterior.
+
+### Deep exploration with randomized value functions
+
+Bootstrapped DQN maintains several value heads. At the start of an episode, one head is selected and used consistently for action choice.
+
+This creates **temporally coherent exploration**: the agent follows one plausible value hypothesis over many steps rather than injecting independent random actions at every step.
+
+The broader principle is posterior sampling:
+
+1. sample a plausible environment or value hypothesis;
+2. act optimally under that hypothesis for a meaningful duration;
+3. update beliefs from the resulting trajectory.
+
+### Go-Explore
+
+Go-Explore separates discovery from robust execution.
+
+#### Phase 1: explore from an archive
+
+Maintain an archive of interesting states. Repeatedly:
+
+1. select an archived state;
+2. return to it, using reset access or a learned return policy;
+3. explore outward;
+4. add newly discovered states and trajectories.
+
+#### Phase 2: robustify
+
+Train a policy to reproduce successful trajectories under environment stochasticity, often using imitation or RL.
+
+The method addresses two different failures:
+
+- **detachment:** the agent leaves a promising region and cannot return;
+- **derailment:** random exploration prevents it from following a delicate path.
+
+### Exploration diagnostics
+
+| Diagnostic | Question |
+|---|---|
+| state visitation histogram | Is novelty actually increasing coverage? |
+| success by exploration seed | Is discovery reliable or lucky? |
+| intrinsic versus external reward | Is the agent optimizing curiosity instead of the task? |
+| bonus decay | Does a familiar state become less rewarding? |
+| model disagreement calibration | Does uncertainty predict real error? |
+| trajectory diversity | Are explorations coherent or merely noisy? |
+| held-out state coverage | Does the method generalize novelty rather than memorize pixels? |
+
+### Exploration design principle
+
+A good exploration signal should be:
+
+- high for learnable, decision-relevant uncertainty;
+- low for irreducible noise;
+- consistent across enough time to reach new regions;
+- scaled so it does not permanently dominate the task reward.
 
 ---
 
-## 13. Multi-Agent RL
+## 13. Multi-Agent Reinforcement Learning
 
-### Plain English
+### Intuition first: other learners make the world move
 
-When multiple agents interact, the environment becomes non-stationary from each agent's perspective — the "environment" includes other learning agents whose behavior changes over time. This breaks the theoretical foundations of single-agent RL (MDPs assume stationary dynamics).
+In single-agent RL, the transition law is assumed stationary. In multi-agent RL, one agent's environment includes the policies of the other agents. When they learn, the effective dynamics change.
 
-### Framework: Stochastic Games
+This turns ordinary control into a game.
 
-A stochastic game (Markov game) extends MDPs to $N$ agents:
+### Markov games
 
-$$(\mathcal{S}, \{\mathcal{A}_i\}_{i=1}^N, P, \{R_i\}_{i=1}^N, \gamma)$$
+A discounted Markov game with $N$ agents can be written
 
-- Joint action: $\mathbf{a} = (a_1, \ldots, a_N)$
-- Transition: $P(s' | s, \mathbf{a})$
-- Each agent has its own reward: $R_i(s, \mathbf{a})$
+$$
+\mathcal G
+=
+\left(
+\mathcal S,
+\{\mathcal A_i\}_{i=1}^N,
+P,
+\{r_i\}_{i=1}^N,
+\gamma,
+\rho_0
+\right).
+$$
 
-Settings:
-- **Cooperative:** All agents share the same reward ($R_1 = R_2 = \ldots$)
-- **Competitive:** Zero-sum ($\sum_i R_i = 0$)
-- **Mixed:** General-sum (most realistic)
+At state $s$, agents choose joint action
 
-### Independent Learners
+$$
+\mathbf a=(a_1,\ldots,a_N).
+$$
 
-Simplest approach: each agent runs its own RL algorithm, treating other agents as part of the environment.
+The environment transitions according to
 
-Problems:
-- Non-stationarity: other agents' policies change → the "MDP" keeps shifting
-- Credit assignment: in cooperative settings, hard to tell which agent's action caused the reward
-- Exponential joint action space: coordination becomes exponentially hard
+$$
+P(s'\mid s,\mathbf a),
+$$
 
-Despite these issues, independent learners often work surprisingly well in practice.
+and agent $i$ receives
 
-### Centralized Training, Decentralized Execution (CTDE)
+$$
+r_i(s,\mathbf a).
+$$
 
-A widely used paradigm in multi-agent RL:
+Settings include:
 
-- **Training:** Agents can share information (other agents' observations, actions, global state)
-- **Execution:** Each agent acts based only on its local observations
+- **fully cooperative:** all agents share a reward;
+- **zero-sum:** one agent's gain is another's loss;
+- **general-sum:** incentives partly align and partly conflict.
 
-**QMIX:** Factorize the joint Q-function into individual utilities:
+In decentralized partially observed games, agent $i$ sees observation $o_i$ rather than the full state.
 
-$$Q_{total}(\mathbf{s}, \mathbf{a}) = f(Q_1(o_1, a_1), \ldots, Q_N(o_N, a_N); s)$$
+### Joint policies and values
 
-Constraint: $f$ must be monotonic in each $Q_i$ (so individual argmax = joint argmax):
+For joint policy
 
-$$\frac{\partial Q_{total}}{\partial Q_i} \geq 0 \quad \forall i$$
+$$
+\boldsymbol\pi(\mathbf a\mid s)
+=
+\prod_i\pi_i(a_i\mid o_i),
+$$
 
-**MAPPO (Multi-Agent PPO):** Each agent runs PPO with a centralized critic $V(s)$ that sees the global state, but individual actors $\pi_i(a_i | o_i)$ that only see local observations. Simple and highly effective.
+agent $i$ has value
 
-![Under CTDE, a centralized critic sees every agent's observations during training, but at deployment that critic is discarded and each agent acts from its local observations alone.](figures/06_ctde.png)
+$$
+V_i^{\boldsymbol\pi}(s)
+=
+\mathbb E_{\boldsymbol\pi}
+\left[
+\sum_{t=0}^{\infty}\gamma^tR_{i,t+1}
+\mid S_0=s
+\right].
+$$
+
+An optimal response generally depends on the other agents' policies. There may be no single policy that is best against every opponent.
+
+### Independent learners
+
+The simplest baseline lets each agent run a single-agent algorithm while treating other agents as part of the environment.
+
+This is attractive because it scales and requires no centralized information. It violates stationarity assumptions because
+
+$$
+P_i^{(t)}(s'\mid s,a_i)
+=
+\sum_{\mathbf a_{-i}}
+P(s'\mid s,a_i,\mathbf a_{-i})
+\prod_{j\neq i}\pi_j^{(t)}(a_j\mid o_j)
+$$
+
+changes as the other policies change.
+
+Symptoms include:
+
+- replay data becoming stale quickly;
+- cycling strategies;
+- unstable value targets;
+- apparent environmental randomness caused by other learners;
+- convergence to poor coordination conventions.
+
+### Centralized training, decentralized execution
+
+CTDE permits global information during training while requiring local policies at deployment.
+
+- **centralized critic:** conditions on the state and possibly all agents' actions;
+- **decentralized actors:** agent $i$ acts using only $o_i$ and allowed messages.
+
+This reduces critic ambiguity during training without requiring centralized control at execution.
+
+### Value decomposition
+
+In a cooperative game, a centralized action-value function is
+
+$$
+Q_{\mathrm{tot}}(s,\mathbf a).
+$$
+
+#### VDN
+
+Value Decomposition Networks assume an additive factorization:
+
+$$
+Q_{\mathrm{tot}}(s,\mathbf a)
+=
+\sum_{i=1}^NQ_i(o_i,a_i).
+$$
+
+Then each agent can choose its local maximizing action and the joint choice maximizes the sum.
+
+The additive restriction can be too weak for interactions that require non-additive coordination.
+
+#### QMIX
+
+QMIX uses a state-conditioned mixing network:
+
+$$
+Q_{\mathrm{tot}}(s,\mathbf a)
+=
+f_s\left(Q_1(o_1,a_1),\ldots,Q_N(o_N,a_N)\right).
+$$
+
+It enforces
+
+$$
+\frac{\partial Q_{\mathrm{tot}}}{\partial Q_i}\geq0.
+$$
+
+This monotonicity implies
+
+$$
+\arg\max_{\mathbf a}Q_{\mathrm{tot}}(s,\mathbf a)
+=
+\left(
+\arg\max_{a_1}Q_1(o_1,a_1),
+\ldots,
+\arg\max_{a_N}Q_N(o_N,a_N)
+\right).
+$$
+
+Thus decentralized greedy execution is consistent with the centralized value.
+
+The cost is representational: some joint action-value functions cannot be represented by a monotonic factorization.
+
+### Centralized critics and MAPPO
+
+MAPPO applies PPO-style updates to decentralized actors while using a centralized value critic:
+
+$$
+V_\phi(s)
+\quad\text{or}\quad
+V_\phi(s,o_1,\ldots,o_N).
+$$
+
+The critic can explain reward variation caused by teammates more effectively than a local-observation critic. The actors remain
+
+$$
+\pi_{\theta_i}(a_i\mid o_i).
+$$
+
+MAPPO's strength is often practical simplicity rather than a unique theoretical guarantee.
+
+### Multi-agent credit assignment
+
+In a cooperative task, a shared terminal reward does not identify which agent's action mattered.
+
+A counterfactual baseline asks what would have happened if agent $i$ changed its action while teammates kept theirs fixed. COMA uses an advantage of the form
+
+$$
+A_i(s,\mathbf a)
+=
+Q(s,\mathbf a)
+-
+\sum_{a_i'}
+\pi_i(a_i'\mid o_i)
+Q(s,(a_i',\mathbf a_{-i})).
+$$
+
+This isolates agent $i$'s contribution relative to its own action distribution.
+
+The critic must estimate counterfactual joint actions accurately, which becomes difficult as the joint action space grows.
 
 ### Communication
 
-Agents can learn to communicate:
-- **CommNet:** Agents' hidden states are averaged and broadcast
-- **DIAL:** Differentiable inter-agent learning — gradients flow through messages during training
-- **TarMAC:** Attention-based communication — agents learn who to talk to
+A communication policy may produce a message
 
-Emergent communication: agents develop simple "languages" to coordinate, even without being told what to communicate.
+$$
+m_i=\mu_i(o_i,h_i)
+$$
 
-### Self-Play
+that influences other agents' actions.
 
-In competitive games, train against yourself:
+Questions include:
 
-$$\pi_{k+1} = \text{BestResponse}(\pi_k) \quad \text{(ideally)}$$
+- who sends to whom;
+- bandwidth and delay;
+- whether messages are differentiable during training;
+- robustness to missing or adversarial messages;
+- whether the learned protocol transfers to new team sizes.
 
-This creates a curriculum of increasing difficulty. The agent improves by finding weaknesses in its own strategy.
+Emergent communication can coordinate behavior, but a message code is not necessarily interpretable or stable under policy updates.
 
-**Challenges:**
-- Strategy cycling (rock beats scissors beats paper beats rock...)
-- Forgetting earlier strategies
-- Overfitting to the current opponent
+### Self-play
 
-**Solutions:**
-- **Fictitious play:** Best respond to the *average* of all past policies
-- **Population-based training:** Maintain a population of diverse agents
-- **Nash averaging:** Regularize toward Nash equilibrium
+In a two-player zero-sum game, repeated approximate best responses create a curriculum:
+
+$$
+\pi_{k+1}\approx\operatorname{BestResponse}(\pi_k).
+$$
+
+Naive self-play can cycle. Rock-paper-scissors is the simplest example: a best response to the current opponent need not be robust to earlier strategies.
+
+Mitigations include:
+
+- opponent pools;
+- fictitious play against an average of past policies;
+- population-based training;
+- league training;
+- equilibrium-oriented meta-solvers.
+
+### Evaluating multi-agent systems
+
+A single win rate against the latest opponent is insufficient. Report:
+
+- a cross-play matrix among policy checkpoints;
+- performance against fixed reference opponents;
+- exploitability when computable;
+- robustness to teammate or opponent replacement;
+- performance under communication failure;
+- seed and population variability.
+
+A policy can improve against its training population while becoming more exploitable outside it.
 
 ---
 
-## 14. Hierarchical RL
+## 14. Hierarchical Reinforcement Learning
 
-### Plain English
+### Intuition first: reason at more than one timescale
 
-Flat RL struggles with long-horizon tasks because credit assignment becomes extremely difficult — a reward 1000 steps later doesn't tell you which of the 1000 actions mattered. Hierarchical RL decomposes problems into levels: a high-level controller sets goals, a low-level controller achieves them.
+A flat policy chooses a primitive action at every step. Hierarchical RL introduces temporally extended decisions such as “go to the doorway,” “pick up the key,” or “navigate to room three.”
 
-Analogy: you don't plan a road trip turn-by-turn. You decide "drive to gas station, then take highway, then exit at city." Each sub-goal is achieved by lower-level driving skills.
+This can improve:
 
-### Options Framework (Sutton et al., 1999)
+- long-horizon credit assignment;
+- exploration;
+- transfer of reusable skills;
+- interpretability of high-level plans.
 
-An **option** $\omega = (\mathcal{I}_\omega, \pi_\omega, \beta_\omega)$ is a temporally extended action:
-- $\mathcal{I}_\omega \subseteq \mathcal{S}$: initiation set (where this option can start)
-- $\pi_\omega(a|s)$: intra-option policy (how to execute)
-- $\beta_\omega(s) \in [0,1]$: termination condition (when to stop)
+A poor hierarchy can also constrain the agent to the wrong abstractions.
 
-A policy over options $\pi(\omega | s)$ creates a semi-MDP: the agent picks an option, follows it until termination, then picks the next.
+### Options
 
-**Option-value function:**
+An option $\omega$ is a triple
 
-$$Q_\Omega(s, \omega) = \sum_a \pi_\omega(a|s) \left[ r(s,a) + \gamma \sum_{s'} P(s'|s,a) U(\omega, s') \right]$$
+$$
+\omega=(\mathcal I_\omega,\pi_\omega,\beta_\omega),
+$$
 
 where:
-$$U(\omega, s') = (1-\beta_\omega(s')) Q_\Omega(s', \omega) + \beta_\omega(s') \max_{\omega'} Q_\Omega(s', \omega')$$
 
-![A high-level policy selects among temporally-extended options; each option runs its own intra-option policy over primitive actions until its termination condition fires, then control returns to the manager (a semi-MDP).](figures/06_hierarchical_options.png)
+- $\mathcal I_\omega\subseteq\mathcal S$ is the initiation set;
+- $\pi_\omega(a\mid s)$ is the intra-option policy;
+- $\beta_\omega(s)\in[0,1]$ is the termination probability.
 
-### Goal-Conditioned Policies
+A policy over options selects
 
-Train a universal policy $\pi(a | s, g)$ that can achieve arbitrary goals:
+$$
+\mu(\omega\mid s).
+$$
 
-$$r_t = -\|s_{t+1} - g\| \quad \text{or} \quad r_t = \mathbf{1}[\|s_{t+1} - g\| < \epsilon]$$
+Once initiated, the option chooses primitive actions until termination.
 
-**Hindsight Experience Replay (HER):** Even if the agent fails to reach goal $g$, it *did* reach some state $s'$. Re-label the trajectory with $g' = s'$ — now it's a successful episode. This dramatically accelerates learning in sparse-reward goal-conditioned settings.
+### Semi-Markov decision process view
 
-**Hierarchical with goals:**
-- High-level policy: $g = \pi_{high}(s)$ — sets sub-goals every $k$ steps
-- Low-level policy: $a = \pi_{low}(s, g)$ — achieves sub-goals
+Suppose option $\omega$ initiated at $S_t=s$ terminates after random duration $K$. Its discounted cumulative reward is
 
-### Feudal Networks (FuN, Vezhnevets et al., 2017)
+$$
+R_t^\omega
+=
+\sum_{j=0}^{K-1}\gamma^jR_{t+j+1}.
+$$
 
-Manager-Worker architecture:
-- **Manager:** operates at lower temporal resolution, sets direction vectors in a learned latent space
-- **Worker:** operates at every step, intrinsically rewarded for following the manager's direction
+The option-value Bellman equation is
 
-Manager's reward: extrinsic task reward
-Worker's reward: cosine similarity between direction moved and direction commanded
+$$
+Q_\mu(s,\omega)
+=
+\mathbb E
+\left[
+R_t^\omega
++
+\gamma^K
+\sum_{\omega'}
+\mu(\omega'\mid S_{t+K})
+Q_\mu(S_{t+K},\omega')
+\right].
+$$
 
-$$r_t^{worker} = \frac{(s_{t+c} - s_t) \cdot g_t}{\|s_{t+c} - s_t\| \|g_t\|}$$
+The duration-dependent discount $\gamma^K$ is the central semi-MDP modification.
 
-### Sub-Goal Discovery
+### Intra-option values
 
-How to find good sub-goals automatically?
+One can also learn while an option is executing. Define
 
-- **Bottleneck states:** States with high betweenness centrality in the state graph (doorways, corridors)
-- **Landmark discovery:** States that are visited on many successful trajectories
-- **Skill discovery via mutual information:** Find options that maximally distinguish themselves:
-$$\max_\omega I(\omega; s_T | s_0)$$
-Maximize mutual information between the option chosen and the terminal state — ensures each option "goes somewhere different."
+$$
+U(\omega,s')
+=
+(1-\beta_\omega(s'))Q(s',\omega)
++
+\beta_\omega(s')\max_{\omega'}Q(s',\omega').
+$$
+
+Then
+
+$$
+Q(s,\omega)
+=
+\sum_a\pi_\omega(a\mid s)
+\left[
+ r(s,a)
++
+\gamma\sum_{s'}P(s'\mid s,a)U(\omega,s')
+\right].
+$$
+
+### Option discovery
+
+Hand-designed options can encode useful domain structure. Learned options must solve three problems:
+
+1. what skill should exist;
+2. where it should start;
+3. when it should terminate.
+
+Option-Critic differentiates intra-option policies and termination functions under an end-to-end objective. Without regularization, options can collapse into nearly identical behaviors or terminate at every step.
+
+### Goal-conditioned policies
+
+A goal-conditioned policy is
+
+$$
+\pi(a\mid s,g).
+$$
+
+A sparse goal reward might be
+
+$$
+r_g(s,a,s')
+=
+\mathbf1\{d(s',g)\leq\varepsilon\}.
+$$
+
+A dense alternative is
+
+$$
+r_g(s,a,s')=-d(s',g),
+$$
+
+but dense shaping can change incentives unless designed carefully.
+
+### Hindsight Experience Replay
+
+A trajectory may fail at the intended goal $g$ but reach another state $g'$. HER relabels the transition with an achieved goal:
+
+$$
+(s_t,a_t,r_g,s_{t+1},g)
+\quad\longrightarrow\quad
+(s_t,a_t,r_{g'},s_{t+1},g').
+$$
+
+This converts failures into successful examples for other goals.
+
+HER is valid when the environment dynamics do not depend on the declared goal and the reward can be recomputed for the relabeled goal. The relabeling changes the goal distribution, so evaluation must remain on the intended test-goal distribution.
+
+### Manager-worker architectures
+
+A high-level manager emits a subgoal every $c$ steps:
+
+$$
+g_k=\pi_H(S_{kc}).
+$$
+
+The low-level worker acts conditionally:
+
+$$
+A_t\sim\pi_L(\cdot\mid S_t,g_k),
+\qquad kc\leq t<(k+1)c.
+$$
+
+The manager receives task reward. The worker often receives an intrinsic reward for making progress toward the subgoal.
+
+A latent-direction reward can be
+
+$$
+r_t^{\mathrm{worker}}
+=
+\frac{
+(\phi(S_{t+c})-\phi(S_t))^\top g_t
+}
+{
+\|\phi(S_{t+c})-\phi(S_t)\|\,\|g_t\|
+}.
+$$
+
+The latent geometry must remain stable enough that a direction retains meaning while both levels learn.
+
+### Unsupervised skill discovery
+
+A skill variable $Z$ indexes different behaviors. One objective is to maximize mutual information between skill and visited states:
+
+$$
+I(Z;S_T\mid S_0).
+$$
+
+Using a discriminator $q_\psi(z\mid s)$, a variational lower bound gives intrinsic reward roughly
+
+$$
+r^{\mathrm{skill}}(s,z)
+=
+\log q_\psi(z\mid s)-\log p(z).
+$$
+
+The agent is rewarded when the resulting state reveals which skill was selected.
+
+This produces diverse skills, not necessarily task-useful skills. Downstream composition remains a separate problem.
+
+### Hierarchy failure modes
+
+- subgoals are unreachable by the worker;
+- the worker changes, making old manager actions nonstationary;
+- options collapse to identical behaviors;
+- options terminate too quickly or never terminate;
+- intrinsic worker reward conflicts with external reward;
+- abstraction hides safety-critical details;
+- a fixed temporal scale is wrong for the task.
 
 ---
 
-## 15. Offline / Batch RL
+## 15. Offline or Batch Reinforcement Learning
 
-### Plain English
+### Intuition first: improve without new interaction
 
-Standard RL requires ongoing interaction with the environment. But what if interaction is expensive or dangerous (healthcare, autonomous driving, robotics)? **Offline RL** learns from a fixed dataset of previously collected transitions — no new exploration.
+Offline RL receives a fixed dataset
 
-This sounds like supervised learning, but there's a crucial difference: we want to find a *better* policy than the one that collected the data. We must reason counterfactually — "what would happen if I took different actions?"
+$$
+\mathcal D
+=
+\{(s_i,a_i,r_i,s_i',d_i)\}_{i=1}^N
+$$
 
-### The Core Challenge: Distribution Shift
+collected by one or more behavior policies. The learner cannot query the environment during training.
 
-If the learned policy visits states not covered by the dataset, we have no idea what happens there. The Q-function can hallucinate arbitrarily high values in unseen regions, causing the policy to confidently take terrible actions.
+The goal is often to produce a policy better than the behavior that generated the data.
 
-Formal performance bounds require explicit coverage or concentrability assumptions. The practical lesson is that a small average policy divergence is not enough when the new policy puts probability on actions whose consequences are absent from the dataset.
+This requires counterfactual reasoning:
 
-![The dataset only covers part of the action space; outside that support the learned Q-function extrapolates and overestimates, so a greedy policy is lured into out-of-distribution actions that are actually poor.](figures/06_offline_rl_shift.png)
+> What would happen under actions that may be rare or absent in the dataset?
 
-### Conservative Q-Learning (CQL, Kumar et al., 2020)
+That question is not always identifiable from the data.
 
-Idea: learn a Q-function that is a **lower bound** on the true Q. This prevents the policy from exploiting overestimated out-of-distribution actions.
+### Support and coverage
 
-Add a regularizer that pushes down Q-values for actions the policy might take, and pushes up Q-values for actions in the dataset:
+Let $d^\beta(s,a)$ be the dataset occupancy and $d^\pi(s,a)$ the target-policy occupancy.
 
-$$\min_Q \alpha \left( \mathbb{E}_{s \sim \mathcal{D}, a \sim \mu(a|s)}[Q(s,a)] - \mathbb{E}_{s,a \sim \mathcal{D}}[Q(s,a)] \right) + \frac{1}{2} \mathbb{E}_{s,a,s' \sim \mathcal{D}}\left[ (Q - \hat{\mathcal{B}}^\pi \hat{Q})^2 \right]$$
+A strong coverage condition has the form
 
-where $\mu$ is the current policy. The first term penalizes high Q-values under the policy while rewarding high Q-values where we have data. The second term is the standard Bellman error.
+$$
+d^\pi(s,a)>0
+\implies
+d^\beta(s,a)>0.
+$$
 
-**Theory boundary:** Particular tabular and function-approximation variants of CQL obtain conservative policy-value or expected-Q guarantees under stated coverage, optimization, and regularization assumptions. This should not be read as a universal pointwise lower bound for every state-action pair in a neural implementation.
+Quantitative analyses often use a concentrability coefficient such as
 
-### Decision Transformer (Chen et al., 2021)
+$$
+C
+=
+\sup_{s,a}
+\frac{d^\pi(s,a)}{d^\beta(s,a)}.
+$$
 
-Reframes RL as **sequence modeling** — no Bellman equations, no value functions.
+If $C$ is infinite, the target policy relies on unsupported state-action pairs.
 
-Input sequence: $(R_1, s_1, a_1, R_2, s_2, a_2, \ldots)$ where $R_t$ is the return-to-go (desired future return from step $t$).
+No algorithm can infer arbitrary counterfactual outcomes from absent data without additional assumptions about smoothness, dynamics, causality, or model class.
 
-Architecture: GPT-style transformer that predicts actions given the history and desired return.
+### Extrapolation error
 
-At test time: condition on a high return-to-go → the model generates actions that achieve high returns (because it learned the pattern: "when return-to-go is high, these are the actions that were taken").
+A critic is trained on dataset actions but queried on policy actions:
 
-**Limitations:**
-- Stitching can be difficult because return-conditioned sequence modeling does not explicitly perform Bellman backups; it is a tendency, not an impossibility theorem
-- Doesn't do credit assignment — relies on return labels in the data
-- Extrapolation beyond demonstrated returns is unreliable and depends on coverage, representation, and conditioning
+$$
+A'\sim\pi(\cdot\mid S').
+$$
 
-### Implicit Q-Learning (IQL, Kostrikov et al., 2022)
+If $A'$ is out of distribution, $Q(S',A')$ may be arbitrarily wrong. Bootstrapping then propagates the error:
 
-Avoids querying out-of-distribution actions entirely. Key trick: use expectile regression to approximate the maximum over actions without ever evaluating OOD actions.
+$$
+y=r+\gamma Q(S',A').
+$$
 
-Value function trained with expectile loss:
+The actor selects high predicted values, so it preferentially chooses positive critic errors.
 
-$$L_V(\psi) = \mathbb{E}_{(s,a) \sim \mathcal{D}}\left[ L_2^\tau(Q_{\hat{\theta}}(s,a) - V_\psi(s)) \right]$$
+### Behavioral cloning as a required baseline
 
-where $L_2^\tau(u) = |\tau - \mathbf{1}(u < 0)| u^2$ and $\tau \in (0.5, 1)$.
+Behavioral cloning solves
 
-As $\tau\to1$, the expectile approaches the upper tail—the essential supremum under the dataset's conditional action distribution—rather than an unconstrained maximum over arbitrary actions. IQL then extracts a policy with advantage-weighted behavioral cloning, keeping the actor tied to observed actions while favoring high-advantage ones.
+$$
+\min_\theta
+-\mathbb E_{(s,a)\sim\mathcal D}
+\left[
+\log\pi_\theta(a\mid s)
+\right].
+$$
+
+It does not improve beyond the demonstrated action distribution through Bellman reasoning, but it avoids many unsupported-action failures. An offline RL method should beat a well-tuned cloning baseline under the same evaluation protocol.
+
+### Behavior-constrained methods
+
+BCQ and BEAR restrict the learned policy toward data-supported actions.
+
+A generic constrained objective is
+
+$$
+\max_\pi
+\mathbb E_{s\sim\mathcal D,\,a\sim\pi}[Q(s,a)]
+$$
+
+subject to
+
+$$
+D(\pi(\cdot\mid s),\beta(\cdot\mid s))\leq\varepsilon,
+$$
+
+where $D$ may be KL, maximum mean discrepancy, or another divergence.
+
+The constraint lowers extrapolation risk but can prevent improvement when the behavior policy is poor.
+
+### Conservative Q-Learning
+
+CQL penalizes high values on actions not supported by the dataset. For discrete actions, a common regularizer is
+
+$$
+\mathcal R_{\mathrm{CQL}}(Q)
+=
+\mathbb E_{s\sim\mathcal D}
+\left[
+\log\sum_a\exp Q(s,a)
+-
+\mathbb E_{a\sim\mathcal D(\cdot\mid s)}Q(s,a)
+\right].
+$$
+
+The total critic objective is schematically
+
+$$
+\boxed{
+\min_Q
+\quad
+\alpha\mathcal R_{\mathrm{CQL}}(Q)
++
+\frac12\mathbb E_{\mathcal D}
+\left[
+Q(s,a)-y(s,a,r,s')
+\right]^2.
+}
+$$
+
+The log-sum-exp term raises pressure on high-valued actions broadly, while the dataset-action term counteracts pressure on observed actions. The net effect is conservative value estimation away from data support.
+
+Particular CQL variants have formal conservative guarantees under explicit assumptions. A neural implementation is not automatically a pointwise lower bound everywhere.
+
+### Implicit Q-Learning
+
+IQL avoids maximizing $Q$ over arbitrary unseen actions.
+
+#### Expectile value regression
+
+For expectile parameter $\tau\in(0.5,1)$, define
+
+$$
+L_2^\tau(u)
+=
+|\tau-\mathbf1\{u<0\}|u^2.
+$$
+
+Fit the value function to dataset action values:
+
+$$
+L_V(\psi)
+=
+\mathbb E_{(s,a)\sim\mathcal D}
+\left[
+L_2^\tau
+\left(Q_{\bar\phi}(s,a)-V_\psi(s)\right)
+\right].
+$$
+
+For large $\tau$, $V$ tracks the upper tail of $Q$ under dataset actions without evaluating arbitrary actions.
+
+#### Q regression
+
+Use
+
+$$
+y=r+\gamma(1-d)V_\psi(s')
+$$
+
+and minimize
+
+$$
+L_Q(\phi)
+=
+\mathbb E_\mathcal D
+\left[
+\left(Q_\phi(s,a)-y\right)^2
+\right].
+$$
+
+#### Advantage-weighted policy extraction
+
+Define
+
+$$
+\widehat A(s,a)=Q_\phi(s,a)-V_\psi(s).
+$$
+
+Fit the policy with weighted behavioral cloning:
+
+$$
+L_\pi(\theta)
+=
+-\mathbb E_{(s,a)\sim\mathcal D}
+\left[
+\exp\left(\frac{\widehat A(s,a)}{\beta}\right)
+\log\pi_\theta(a\mid s)
+\right],
+$$
+
+usually with clipped weights.
+
+The actor remains tied to observed actions while favoring those with higher estimated advantage.
+
+### Decision Transformer
+
+Decision Transformer treats offline trajectories as sequences. A token stream may contain
+
+$$
+(G_t,S_t,A_t,G_{t+1},S_{t+1},A_{t+1},\ldots),
+$$
+
+where $G_t$ is return-to-go.
+
+The model predicts
+
+$$
+\pi_\theta(A_t\mid G_t,S_{\leq t},A_{<t}).
+$$
+
+At inference, the user specifies a desired return and updates the remaining return as rewards arrive.
+
+This approach avoids explicit Bellman backups. Its performance depends heavily on dataset coverage and whether high-return conditioning corresponds to coherent action patterns in the data.
+
+It does not create evidence for returns larger than those supported by the dataset merely because a larger number is supplied at inference.
+
+### Offline model-based RL
+
+A learned dynamics model can generate counterfactual transitions, but it faces the same support problem. The policy may exploit model error in unseen regions.
+
+Offline model-based methods therefore combine:
+
+- uncertainty penalties;
+- short rollouts;
+- behavior constraints;
+- pessimistic value estimates;
+- model ensembles.
+
+The absence of online correction makes calibration especially important.
+
+### Offline evaluation
+
+Before deployment, one may use:
+
+- importance sampling;
+- doubly robust estimators;
+- fitted Q evaluation;
+- model-based simulation;
+- held-out environment tests when available.
+
+Every method requires support or modeling assumptions. Report weight effective sample size, model class, uncertainty intervals, and sensitivity to clipping or pessimism.
+
+### Offline RL comparison
+
+| Family | Main defense | Main limitation |
+|---|---|---|
+| Behavioral cloning | never leaves demonstrated policy intentionally | cannot use reward to improve much beyond data behavior |
+| Behavior-constrained actor-critic | limits policy divergence | may be overly conservative |
+| CQL-style pessimism | lowers unsupported Q-values | conservatism is hard to calibrate |
+| IQL-style extraction | avoids explicit OOD action maximization | depends on dataset action quality and advantage estimates |
+| Return-conditioned sequence model | imitates high-return trajectory patterns | weak extrapolation and no explicit Bellman stitching guarantee |
+| Offline model-based | simulates counterfactuals | model exploitation without online repair |
 
 ---
 
-## 16. RL from Human Feedback (RLHF)
+## 16. Reinforcement Learning from Human Feedback
 
-### Plain English
+### Why preferences enter the loop
 
-Traditional RL optimizes a scalar reward, but for tasks such as helpful dialogue or image quality, writing a sufficiently complete reward by hand is often impractical. RLHF estimates a preference signal from comparisons and then optimizes against that imperfect proxy.
+For open-ended outputs, designers may not be able to write a complete scalar reward. Humans can often compare two concrete outputs more reliably than they can specify a full reward function.
 
-Preference-based post-training became an important family of techniques for instruction following and alignment. Public information does not justify attributing any proprietary assistant to one method alone. Part VIII gives a dated, deeper treatment.
+RLHF converts preference comparisons into a training signal. It does not eliminate reward design; it replaces a hand-coded reward with a learned and imperfect proxy.
 
-### The RLHF Pipeline
+Part VIII develops this topic in depth. This section establishes the connection to standard RL.
 
-**Step 1: Supervised Fine-Tuning (SFT)**
-Start with a pretrained LLM, fine-tune on high-quality demonstrations.
+### Stage 1: supervised fine-tuning
 
-**Step 2: Reward Modeling**
-Collect preference data: given prompt $x$ and two responses $y_1, y_2$, a human labels which is better.
+Given demonstrations $(x,y)$, minimize token-level negative log likelihood:
 
-Train a reward model $r_\phi(x, y)$ using the Bradley-Terry model:
+$$
+\mathcal L_{\mathrm{SFT}}
+=
+-\mathbb E_{(x,y)}
+\left[
+\sum_{t=1}^{|y|}
+\log\pi_\theta(y_t\mid x,y_{<t})
+\right].
+$$
 
-$$P(y_1 \succ y_2 | x) = \sigma(r_\phi(x, y_1) - r_\phi(x, y_2))$$
+The resulting policy often serves as a reference $\pi_{\mathrm{ref}}$.
 
-Loss:
+### Stage 2: preference or reward modeling
 
-$$L(\phi) = -\mathbb{E}_{(x, y_w, y_l)} \left[ \log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l)) \right]$$
+Given prompt $x$, preferred response $y_w$, and dispreferred response $y_l$, the Bradley-Terry model assumes
 
-where $y_w$ is the preferred (winning) response and $y_l$ is the dispreferred (losing) one.
+$$
+P(y_w\succ y_l\mid x)
+=
+\sigma\left(r_\phi(x,y_w)-r_\phi(x,y_l)\right).
+$$
 
-**Step 3: Policy Optimization**
-Optimize the LLM policy $\pi_\theta$ to maximize the learned reward while staying close to the reference policy $\pi_{ref}$ (the SFT model):
+The loss is
 
-$$\max_\theta \mathbb{E}_{x \sim \mathcal{D}, y \sim \pi_\theta(\cdot|x)} \left[ r_\phi(x, y) - \beta D_{KL}(\pi_\theta(\cdot|x) \| \pi_{ref}(\cdot|x)) \right]$$
+$$
+\mathcal L_{\mathrm{RM}}(\phi)
+=
+-\mathbb E
+\left[
+\log\sigma\left(r_\phi(x,y_w)-r_\phi(x,y_l)\right)
+\right].
+$$
 
-The KL penalty limits drift from the reference policy and can slow exploitation of reward-model errors. It does not prevent reward hacking or prove alignment with human intent.
+The model identifies reward differences, not an absolute reward origin. Adding the same prompt-dependent constant to all response rewards changes no pairwise probability.
 
-In PPO-style RLHF, a prompt begins an episode, each generated token is an action, the learned task reward is usually terminal, and a token-level KL term supplies dense regularization.
+### Stage 3: KL-regularized policy optimization
 
-![The RLHF pipeline: supervised fine-tuning produces a reference policy, a reward model is trained from human preference comparisons, then PPO optimizes the policy against that reward with a KL penalty anchoring it to the reference.](figures/06_rlhf_pipeline.png)
+A common objective is
 
-### Direct Preference Optimization (DPO, Rafailov et al., 2023)
+$$
+\boxed{
+\max_\pi
+\mathbb E_{x,\,y\sim\pi(\cdot\mid x)}
+\left[r_\phi(x,y)\right]
+-
+\beta
+\mathbb E_x
+D_{\mathrm{KL}}
+\left(
+\pi(\cdot\mid x)
+\|\pi_{\mathrm{ref}}(\cdot\mid x)
+\right).
+}
+$$
 
-Key insight: the optimal policy under the RLHF objective has a closed form:
+The KL term limits drift and can slow exploitation of reward-model errors. It does not prove alignment with human intent.
 
-$$\pi^*(y|x) = \frac{1}{Z(x)} \pi_{ref}(y|x) \exp\left(\frac{r(x,y)}{\beta}\right)$$
+### Closed-form optimum
 
-Rearranging: $r(x,y) = \beta \log \frac{\pi^*(y|x)}{\pi_{ref}(y|x)} + \beta \log Z(x)$
+For fixed $x$, fixed reward, $\beta>0$, and finite normalizer, the optimizer is
 
-Substituting into the Bradley-Terry preference model, the $Z(x)$ terms cancel:
+$$
+\boxed{
+\pi^*(y\mid x)
+=
+\frac1{Z(x)}
+\pi_{\mathrm{ref}}(y\mid x)
+\exp\left(\frac{r(x,y)}{\beta}\right).
+}
+$$
 
-$$\boxed{L_{DPO}(\theta) = -\mathbb{E}_{(x,y_w,y_l)}\left[ \log \sigma\left( \beta \log\frac{\pi_\theta(y_w|x)}{\pi_{ref}(y_w|x)} - \beta \log\frac{\pi_\theta(y_l|x)}{\pi_{ref}(y_l|x)} \right) \right]}$$
+This is a Boltzmann reweighting of the reference policy. It cannot place probability outside the reference support.
 
-DPO eliminates from the policy-update stage the need for:
-- Training a separate reward model
-- Running RL optimization (PPO)
-- On-policy generation during that update; the preference dataset still had to be collected, often from model samples
+### Direct Preference Optimization
 
-It directly optimizes the policy on preference data using a classification-like loss.
+Rearrange the optimal policy:
 
-**Tradeoffs:**
-- DPO: simpler, faster, no reward model — but on-policy data can help PPO-based methods generalize better
-- PPO-based RLHF: more complex, but can explore and potentially find better solutions than what's in the preference data
+$$
+r(x,y)
+=
+\beta\log\frac{\pi^*(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}
++
+\beta\log Z(x).
+$$
 
-### Constitutional AI / RLAIF
+Substituting into the Bradley-Terry model cancels $Z(x)$, yielding the DPO loss
 
-Constitutional AI separates two related ideas:
-1. a supervised phase in which a model critiques and revises responses using an explicit constitution; and
-2. an RLAIF phase in which AI-generated preferences train a preference/reward model used for policy optimization.
+$$
+\boxed{
+\mathcal L_{\mathrm{DPO}}(\theta)
+=
+-\mathbb E
+\log\sigma
+\left(
+\beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}
+-
+\beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}
+\right).
+}
+$$
 
-This can reduce reliance on direct human comparison labels and makes some principles explicit, but it transfers error and bias to the constitution, critique model, and AI judge rather than eliminating supervision problems.
+DPO removes an explicit reward model and online RL loop from the policy-update stage. It remains limited by preference-data quality and coverage.
 
-### Connections to RL Theory
+### Constitutional AI and RLAIF
 
-RLHF maps to the standard RL framework:
-- **State:** prompt $x$ + tokens generated so far
-- **Action:** next token
-- **Policy:** the language model $\pi_\theta(a_t | s_t)$
-- **Reward:** sparse — assigned at end of generation by reward model (or shaped)
-- **Episode:** generating one complete response
-- **KL constraint:** acts like a trust region, preventing policy collapse
+An explicit constitution can guide critique and revision. AI-generated comparisons can then replace some human labels.
 
-The KL-constrained objective has an analytic solution (see DPO above), which is why the problem admits simpler optimization than general RL. But the bandit-like structure (one reward per episode) and high-dimensional action space (vocabulary size per token) make it distinct from classic RL settings.
+This changes the source of supervision; it does not remove supervision error. Bias can enter through:
+
+- the constitution;
+- the critique model;
+- the preference judge;
+- prompt selection;
+- policy-induced judge exploitation.
+
+### RLHF as an RL problem
+
+For token generation:
+
+- state: prompt plus generated prefix;
+- action: next token;
+- transition: append the token;
+- terminal reward: learned preference or task score;
+- shaped reward: per-token KL penalty;
+- episode: one response.
+
+The environment transition is deterministic within generation, but the action space is large and reward is often sparse.
 
 ---
 
-## 17. Inverse RL & Imitation Learning
+## 17. Inverse RL and Imitation Learning
 
-### Plain English
+### Intuition first: learn from behavior when reward is absent
 
-What if you have expert demonstrations but no reward function? Two approaches:
-1. **Imitation learning:** Directly copy the expert's behavior
-2. **Inverse RL:** Infer what reward function the expert must be optimizing, then optimize that
+Demonstrations provide actions, not necessarily the objective that produced them.
 
-The distinction matters, but neither method guarantees recovery of a unique underlying objective. Many reward functions induce the same behavior, and inverse RL requires structural assumptions or priors to resolve this non-identifiability. A recovered reward may generalize beyond demonstrations when those assumptions are appropriate.
+Two broad strategies are:
 
-### Behavioral Cloning
+- **imitation learning:** reproduce expert behavior directly;
+- **inverse reinforcement learning:** infer a reward under which the behavior is plausible, then solve the resulting control problem.
 
-The simplest approach — treat it as supervised learning:
+The distinction is important because a recovered reward may transfer across changed dynamics, but rewards are generally not uniquely identifiable from behavior alone.
 
-$$\min_\theta \mathbb{E}_{(s,a) \sim \mathcal{D}_{expert}} \left[ -\log \pi_\theta(a | s) \right]$$
+### Behavioral cloning
 
-**Problem: compounding errors.** The learned policy makes a small mistake, enters a state the expert never visited, makes a bigger mistake, and rapidly diverges. A policy with error $\epsilon$ per step accumulates $O(T^2 \epsilon)$ total error over $T$ steps (the errors compound quadratically because each error shifts the state distribution).
+Given expert dataset
 
-### DAgger (Dataset Aggregation, Ross et al., 2011)
+$$
+\mathcal D_E=\{(s_i,a_i)\},
+$$
 
-Fixes compounding errors by iteratively collecting expert labels on the *learner's* state distribution:
+behavioral cloning minimizes
 
+$$
+\mathcal L_{\mathrm{BC}}(\theta)
+=
+-\mathbb E_{(s,a)\sim\mathcal D_E}
+\left[
+\log\pi_\theta(a\mid s)
+\right].
+$$
+
+This is supervised learning under the expert's state distribution.
+
+### Compounding error
+
+Suppose the cloned policy makes an action error with probability at most $\varepsilon$ on expert-distributed states. An early error can move the learner into states absent from the training data, where later error may be much larger.
+
+Under standard finite-horizon imitation analyses, naive behavioral cloning can incur a performance gap scaling like
+
+$$
+O(T^2\varepsilon),
+$$
+
+rather than merely $O(T\varepsilon)$.
+
+The quadratic term reflects distribution shift: each error can affect all remaining steps.
+
+### DAgger
+
+Dataset Aggregation trains on the learner's own visited states.
+
+```text
+initialize dataset with expert demonstrations
+train pi_1
+
+for iteration i = 1, ..., K:
+    execute a mixture involving pi_i
+    collect states visited by the learner
+    ask the expert for the correct action at those states
+    aggregate the new labeled states into the dataset
+    train pi_{i+1} on the aggregate
 ```
-1. Train π₁ on expert demonstrations D
-2. For i = 1, 2, ...:
-   a. Execute πᵢ to collect states
-   b. Query expert for labels on these states
-   c. Aggregate: D ← D ∪ new_data
-   d. Train πᵢ₊₁ on D
-```
 
-**Guarantee, informally:** Under the online-learning and bounded cost-to-go assumptions in the DAgger analysis, the learned mixture contains a policy whose performance gap scales roughly linearly with horizon and classification regret, rather than the $O(T^2\epsilon)$ compounding behavior of naive behavioral cloning. The exact bound retains horizon and problem-dependent constants; it is not simply $O(\epsilon_{class})$.
+DAgger converts sequential imitation into an online supervised-learning problem. Under its assumptions, it can reduce the horizon dependence from the quadratic compounding behavior toward a linear dependence on horizon and classification regret.
 
-**Limitation:** Requires an interactive expert that can label any state — often impractical.
+The practical cost is an interactive expert capable of labeling states the learner visits, including unsafe or nonsensical ones.
 
-![Behavioral cloning drifts: a small error moves the learner into states the expert never visited, where errors compound quadratically; DAgger fixes this by querying the expert for correct actions on the learner's own visited states and aggregating them into training.](figures/06_imitation_learning.png)
+### Reward non-identifiability
 
-### Maximum Entropy Inverse RL (Ziebart et al., 2008)
+Different rewards can induce the same optimal policy.
 
-Assume the expert is Boltzmann-rational — more likely to choose higher-reward trajectories:
+A particularly important equivalence is potential-based shaping:
 
-$$P(\tau) \propto \exp\left( \sum_t r(s_t, a_t) \right)$$
+$$
+r'(s,a,s')
+=
+r(s,a,s')
++
+\gamma\Phi(s')-\Phi(s).
+$$
 
-The reward is linear in features: $r(s,a) = \boldsymbol{\theta}^\top \mathbf{f}(s,a)$.
+Under standard assumptions, $r$ and $r'$ have the same optimal policies.
 
-Find θ such that the policy induced by this reward matches the expert's feature expectations:
+Therefore demonstrations alone cannot distinguish all behaviorally equivalent rewards. IRL requires assumptions or priors, such as:
 
-$$\mathbb{E}_{\pi_\theta}[\mathbf{f}] = \mathbb{E}_{\pi_{expert}}[\mathbf{f}]$$
+- linear rewards in known features;
+- maximum-entropy behavior;
+- simplicity or smoothness priors;
+- multiple environments;
+- suboptimality models.
 
-This is equivalent to maximum likelihood:
+### Maximum-entropy inverse RL
 
-$$\max_\theta \sum_{\tau \in \mathcal{D}} \log P(\tau | \theta) = \max_\theta \sum_\tau \left[ \theta^\top \mathbf{f}(\tau) - \log Z(\theta) \right]$$
+Assume a trajectory reward
 
-The partition function $Z(\theta)$ requires solving the forward RL problem (finding the optimal policy for reward θ) at each gradient step — expensive but principled.
+$$
+R_\theta(\tau)
+=
+\theta^\top f(\tau),
+$$
 
-### GAIL (Generative Adversarial Imitation Learning, Ho & Ermon, 2016)
+where
 
-Frames imitation learning as a GAN. Using the convention that $D_\phi(s,a)$ is the probability that a transition came from the learner:
-- **Discriminator** $D_\phi(s,a)$: distinguishes learner transitions from expert transitions
-- **Policy** $\pi_\theta$: generates transitions that fool the discriminator
+$$
+f(\tau)=\sum_t f(S_t,A_t).
+$$
 
-$$\min_\theta \max_\phi \mathbb{E}_{\pi_\theta}[\log D_\phi(s,a)] + \mathbb{E}_{\pi_{expert}}[\log(1 - D_\phi(s,a))]$$
+Maximum-entropy IRL models expert trajectories as
 
-The policy can use $r_t=-\log D_\phi(s_t,a_t)$, rewarding transitions that the discriminator considers expert-like. Other presentations reverse the discriminator labels; the objective and reward must change consistently with the convention.
+$$
+p_\theta(\tau)
+=
+\frac1{Z(\theta)}
+\exp\left(\theta^\top f(\tau)\right)
+\,p_{\mathrm{dyn}}(\tau),
+$$
 
-**Connection to IRL:** GAIL matches occupancy measures through adversarial training and has a maximum-causal-entropy IRL interpretation. It avoids repeatedly solving a separately parameterized outer reward-learning problem, but policy optimization still requires RL updates. The discriminator supplies a learned, nonstationary surrogate reward; it is not necessarily an interpretable or transferable task reward.
+where $p_{\mathrm{dyn}}$ contains initial-state and transition probabilities.
 
-**Advantages over behavioral cloning:**
-- Handles the distribution shift problem (trains on its own state distribution)
-- Can recover from mistakes (because it gets reward signal everywhere, not just in expert states)
+For expert trajectories $\mathcal D_E$, the log likelihood is
 
-**Advantages over classical IRL:**
-- Avoids explicit reward recovery and repeated full forward solves in the classical formulation
-- Optimizes occupancy matching directly, at the cost of adversarial-training instability
+$$
+\ell(\theta)
+=
+\sum_{\tau\in\mathcal D_E}
+\theta^\top f(\tau)
+-
+|\mathcal D_E|\log Z(\theta)
++
+\text{constant}.
+$$
+
+Its gradient is
+
+$$
+\boxed{
+\nabla_\theta\ell(\theta)
+=
+|\mathcal D_E|
+\left(
+\mathbb E_{\tau\sim\mathcal D_E}[f(\tau)]
+-
+\mathbb E_{\tau\sim p_\theta}[f(\tau)]
+\right).
+}
+$$
+
+Learning matches expert feature expectations to those induced by the current reward model.
+
+Computing the model expectation requires solving a forward soft-control problem or an equivalent dynamic program.
+
+### Generative Adversarial Imitation Learning
+
+Let $D_\phi(s,a)$ denote the probability that a state-action pair came from the expert. GAIL solves a game of the form
+
+$$
+\min_\pi\max_D
+\quad
+\mathbb E_{(s,a)\sim d_E}
+[\log D(s,a)]
++
+\mathbb E_{(s,a)\sim d_\pi}
+[\log(1-D(s,a))]
+-
+\lambda\mathcal H(\pi).
+$$
+
+The discriminator learns to separate expert and learner occupancy measures. The policy learns to make its occupancy indistinguishable from the expert's.
+
+With this label convention, a policy reward can be chosen as
+
+$$
+r_D(s,a)=-\log(1-D_\phi(s,a)),
+$$
+
+which is large when the discriminator views the learner transition as expert-like.
+
+Other papers reverse the discriminator labels; the objective and reward must be changed consistently.
+
+### Occupancy-measure view
+
+The discounted occupancy of a policy is
+
+$$
+d_\pi(s,a)
+=
+(1-\gamma)
+\sum_{t=0}^{\infty}
+\gamma^t
+\Pr_\pi(S_t=s,A_t=a).
+$$
+
+Imitation can be viewed as matching
+
+$$
+d_\pi\approx d_E.
+$$
+
+Behavioral cloning matches conditional actions on expert states. GAIL trains on learner-generated states and therefore addresses some covariate shift, but introduces adversarial optimization and a nonstationary learned reward.
+
+### Comparing imitation and inverse RL
+
+| Method | Learns explicit reward? | Needs environment interaction? | Main strength | Main failure mode |
+|---|---:|---:|---|---|
+| Behavioral cloning | no | no | simple supervised baseline | compounding distribution shift |
+| DAgger | no | yes, plus expert queries | labels learner states | expensive interactive expert |
+| MaxEnt IRL | yes | requires forward solves or model | transferable objective under assumptions | reward non-identifiability and computation |
+| GAIL | implicit discriminator reward | yes | occupancy matching on learner distribution | adversarial instability and opaque reward |
 
 ---
 
-## Knowledge check and exercises
+## Cross-cutting themes
 
-1. Explain why bandit UCB guarantees do not automatically transfer to deep MDPs.
-2. Give an example of support mismatch that no offline estimator can resolve without additional assumptions.
-3. Describe one reward-identifiability ambiguity in inverse RL.
-4. **Research exercise:** choose one surveyed area, write its formal problem statement, strongest coverage or observability assumption, and one falsifying stress test.
+### 1. Distribution shift
 
-**Primary readings:** Pathak et al. (2017), ICM; Rashid et al. (2018), QMIX; Sutton et al. (1999), Options; Kumar et al. (2020), CQL; Kostrikov et al. (2022), IQL; Ross et al. (2011), DAgger; Ho and Ermon (2016), GAIL.
+- exploration changes where data are collected;
+- other agents change effective dynamics;
+- a manager changes the worker's goal distribution;
+- offline RL evaluates actions absent from data;
+- imitation learners visit states absent from demonstrations;
+- RLHF policies generate outputs unlike reward-model training data.
+
+### 2. Credit assignment
+
+- curiosity must identify useful novelty;
+- teams must assign shared reward to individuals;
+- hierarchies must assign task reward across timescales;
+- offline critics must infer which dataset actions were good;
+- preference learning assigns one comparison to long sequences.
+
+### 3. Proxy objectives
+
+- intrinsic reward is a proxy for useful information;
+- centralized critics proxy decentralized contribution;
+- skill diversity is a proxy for downstream usefulness;
+- pessimism is a proxy for unsupported uncertainty;
+- learned human preference is a proxy for intended quality;
+- discriminator reward is a proxy for expert occupancy.
+
+### 4. Identifiability
+
+Sometimes the data do not contain enough information to answer the desired question:
+
+- an unvisited action cannot be evaluated offline;
+- one trajectory may not reveal which teammate mattered;
+- expert behavior may be optimal for many rewards;
+- a preference comparison does not reveal absolute utility;
+- stochastic novelty may not be learnable uncertainty.
+
+Recognizing non-identifiability is more important than applying a more complicated optimizer.
 
 ---
 
-*Next: Part VII — Practical & Mathematical Foundations*
+## Common misconceptions
+
+### “Exploration means adding more random noise”
+
+Useful long-horizon exploration often requires coherent hypotheses or skills, not independent noise.
+
+### “A multi-agent environment is just a larger MDP”
+
+A centralized joint controller can be written as an MDP, but decentralized learning faces changing opponents, partial observations, and equilibrium issues.
+
+### “Hierarchy always improves long-horizon credit assignment”
+
+Only when the learned temporal abstraction matches the task. A poor hierarchy can make the optimal behavior unreachable.
+
+### “Offline RL is supervised learning on rewards”
+
+Offline RL must estimate consequences under a changed policy, creating a counterfactual support problem.
+
+### “DPO contains no RL ideas”
+
+Its derivation comes from a KL-regularized reward-maximization problem, even though its policy update is supervised-style.
+
+### “Inverse RL recovers the true reward”
+
+Behavior generally identifies only an equivalence class of rewards under the chosen assumptions.
+
+### “Imitating occupancy guarantees identical intent”
+
+Matching behavior on one environment does not uniquely determine the objective or guarantee transfer under changed dynamics.
+
+---
+
+## Chapter summary
+
+1. Directed exploration values information, not merely random action diversity.
+2. Multi-agent RL replaces a stationary control problem with a game involving coordination, competition, and nonstationarity.
+3. Hierarchical RL introduces temporally extended actions or goals, trading flexibility for reusable abstraction.
+4. Offline RL is fundamentally limited by dataset support and critic extrapolation.
+5. RLHF learns and optimizes a preference proxy under a policy-drift constraint.
+6. Imitation learning copies behavior; inverse RL tries to infer an objective, but that objective is not uniquely identifiable without assumptions.
+7. Across all six areas, distribution shift, credit assignment, proxy error, and missing counterfactuals are the recurring difficulties.
+
+---
+
+## Knowledge check
+
+1. Why do bandit UCB guarantees not directly transfer to a deep MDP?
+2. Give an example of a curiosity signal that rewards irreducible noise.
+3. Prove that QMIX's monotonicity constraint makes decentralized greedy action selection consistent with centralized maximization.
+4. Write the option Bellman equation and explain the factor $\gamma^K$.
+5. State a support condition required for offline policy evaluation.
+6. Explain how CQL and IQL avoid unsupported-action overestimation in different ways.
+7. Derive DPO from the KL-regularized optimal policy and Bradley-Terry preferences.
+8. Give two behaviorally equivalent reward functions related by potential shaping.
+9. Explain why DAgger changes the state distribution on which the classifier is trained.
+10. Distinguish behavior cloning, occupancy matching, and reward inference.
+
+## Research exercises
+
+### 1. Exploration stress test
+
+Create an environment with both:
+
+- a stochastic “noisy TV” state;
+- a difficult but learnable sparse-reward path.
+
+Compare $\varepsilon$-greedy, RND, and an ensemble-information bonus. Report whether intrinsic reward correlates with task progress and epistemic uncertainty.
+
+### 2. Multi-agent cross-play
+
+Train several independent populations in a small coordination or competitive game. Produce a checkpoint-by-checkpoint cross-play matrix. Show whether performance against the latest opponent predicts robustness to the full population.
+
+### 3. Option-collapse audit
+
+Train a skill-discovery or option method. Measure:
+
+- state-visitation diversity by skill;
+- pairwise policy divergence;
+- option duration;
+- downstream transfer.
+
+Test whether high mutual information actually yields task-useful skills.
+
+### 4. Offline support stress test
+
+Construct a dataset that omits one high-reward action in a subset of states. Compare behavioral cloning, CQL, IQL, and an unconstrained actor-critic. Explain which conclusions are identifiable from the data and which depend on function-approximation extrapolation.
+
+### 5. Preference-model shift
+
+Train a toy reward model on comparisons from one policy, then optimize a new policy against it. Measure reward-model score, held-out true reward, and distance from the comparison-data distribution. Identify the onset of proxy exploitation.
+
+### 6. Imitation under dynamics shift
+
+Train behavioral cloning, DAgger, and GAIL in one dynamics setting. Evaluate under changed transition noise. Determine whether any inferred or implicit objective transfers better than direct action imitation.
+
+## Primary readings
+
+### Exploration
+
+- Auer, Cesa-Bianchi, and Fischer (2002), **Finite-Time Analysis of the Multiarmed Bandit Problem**.
+- Bellemare et al. (2016), **Unifying Count-Based Exploration and Intrinsic Motivation**.
+- Pathak et al. (2017), **Curiosity-Driven Exploration by Self-Supervised Prediction**.
+- Burda et al. (2019), **Exploration by Random Network Distillation**.
+- Osband et al. (2016), **Deep Exploration via Bootstrapped DQN**.
+- Ecoffet et al. (2019/2021), **Go-Explore**.
+
+### Multi-agent RL
+
+- Littman (1994), **Markov Games as a Framework for Multi-Agent Reinforcement Learning**.
+- Sunehag et al. (2018), **Value-Decomposition Networks**.
+- Rashid et al. (2018), **QMIX**.
+- Foerster et al. (2018), **Counterfactual Multi-Agent Policy Gradients**.
+- Yu et al. (2022), **The Surprising Effectiveness of PPO in Cooperative Multi-Agent Games**.
+
+### Hierarchical RL
+
+- Sutton, Precup, and Singh (1999), **Between MDPs and Semi-MDPs: A Framework for Temporal Abstraction in Reinforcement Learning**.
+- Bacon, Harb, and Precup (2017), **The Option-Critic Architecture**.
+- Andrychowicz et al. (2017), **Hindsight Experience Replay**.
+- Vezhnevets et al. (2017), **FeUdal Networks for Hierarchical Reinforcement Learning**.
+
+### Offline RL
+
+- Fujimoto, Meger, and Precup (2019), **Off-Policy Deep Reinforcement Learning without Exploration**.
+- Kumar et al. (2019), **Stabilizing Off-Policy Q-Learning via Bootstrapping Error Reduction**.
+- Kumar et al. (2020), **Conservative Q-Learning for Offline Reinforcement Learning**.
+- Kostrikov, Nair, and Levine (2022), **Offline Reinforcement Learning with Implicit Q-Learning**.
+- Chen et al. (2021), **Decision Transformer**.
+
+### Preferences and imitation
+
+- Ziebart et al. (2008), **Maximum Entropy Inverse Reinforcement Learning**.
+- Ross, Gordon, and Bagnell (2011), **A Reduction of Imitation Learning and Structured Prediction to No-Regret Online Learning**.
+- Ho and Ermon (2016), **Generative Adversarial Imitation Learning**.
+- Ouyang et al. (2022), **Training Language Models to Follow Instructions with Human Feedback**.
+- Rafailov et al. (2023), **Direct Preference Optimization**.
+
+---
+
+*Next: Part VII — Practical and Mathematical Foundations.*

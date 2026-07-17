@@ -1,289 +1,732 @@
-# Part III: Function Approximation
-
----
+# Part III — Function Approximation
 
 ## Learning objectives
 
 By the end of this chapter, you should be able to:
 
-- derive semi-gradient TD with linear features;
-- explain the projected Bellman fixed point and the deadly-triad risk pattern;
-- implement the stabilizing components of DQN; and
-- distinguish architectural extensions from changes to the learning target or data distribution.
+- explain why generalization is necessary once a value table is too large;
+- derive semi-gradient Monte Carlo and TD updates for linear value functions;
+- interpret linear TD as solving a projected Bellman fixed-point equation;
+- explain the deadly triad as a risk pattern rather than a complete safety theorem;
+- derive the DQN and Double-DQN targets;
+- distinguish changes to representation, targets, replay sampling, exploration, and return modeling.
 
-**Prerequisites:** Parts I–II, gradients, and least-squares projection.
+### Standing assumptions
 
-## 7. Value Function Approximation
-
-### Plain English
-
-Tabular methods store a separate value for every state (or state-action pair). This breaks down when:
-- The state space is huge (backgammon: ~10²⁰ states)
-- The state space is continuous (robot joint angles, velocities)
-- We want to generalize — if we've seen a state, we should know something about *similar* states
-
-The solution: represent the value function with a parameterized function $\hat{v}(s; \mathbf{w})$ where $\mathbf{w}$ is a weight vector. Now we update weights instead of table entries, and similar states automatically get similar values.
-
-![A tabular lookup stores one value per state and cannot generalize, while a parameterized function $\hat{v}(s; \mathbf{w})$ fits the observed states with a smooth curve that also assigns sensible values to unseen ones.](figures/03_tabular_vs_approx.png)
-
-### Setup
-
-We want to approximate $v_\pi(s) \approx \hat{v}(s; \mathbf{w})$ where $\mathbf{w} \in \mathbb{R}^d$ and $d \ll |\mathcal{S}|$.
-
-The objective — minimize mean squared value error weighted by state distribution $\mu$:
-
-$$\overline{VE}(\mathbf{w}) = \sum_{s \in \mathcal{S}} \mu(s) \left[ v_\pi(s) - \hat{v}(s; \mathbf{w}) \right]^2$$
-
-We don't know $v_\pi$, but we can use targets from MC or TD as substitutes.
-
-### Stochastic Gradient Descent
-
-General SGD update toward a target $U_t$:
-
-$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha \left[ U_t - \hat{v}(S_t; \mathbf{w}_t) \right] \nabla_\mathbf{w} \hat{v}(S_t; \mathbf{w}_t)$$
-
-Different choices of target $U_t$:
-- **MC target:** $U_t = G_t$ — true gradient, unbiased, converges to local minimum
-- **TD target:** $U_t = R_{t+1} + \gamma \hat{v}(S_{t+1}; \mathbf{w}_t)$ — semi-gradient (because target depends on w)
-
-### Linear Function Approximation
-
-$$\hat{v}(s; \mathbf{w}) = \mathbf{w}^\top \mathbf{x}(s) = \sum_{i=1}^d w_i x_i(s)$$
-
-where $\mathbf{x}(s)$ is a feature vector for state $s$.
-
-Gradient: $\nabla_\mathbf{w} \hat{v}(s; \mathbf{w}) = \mathbf{x}(s)$
-
-TD(0) update becomes:
-
-$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha \, \delta_t \, \mathbf{x}(S_t)$$
-
-where $\delta_t = R_{t+1} + \gamma \mathbf{w}_t^\top \mathbf{x}(S_{t+1}) - \mathbf{w}_t^\top \mathbf{x}(S_t)$
-
-**Projected fixed point and convergence.** Let $X$ be the feature matrix, $D_\pi$ the diagonal stationary-state distribution, and $\Pi_{D_\pi}$ the weighted least-squares projection onto the column space of $X$. Under standard on-policy assumptions—an ergodic Markov chain, full-rank features, bounded rewards, and Robbins–Monro step sizes—linear TD(0) converges to the projected Bellman fixed point
-
-$$Xw_{TD}=\Pi_{D_\pi}T^\pi(Xw_{TD}).$$
-
-This is generally **not** the minimizer of the unprojected squared Bellman residual. A standard approximation bound is
-
-$$\|Xw_{TD}-v_\pi\|_{D_\pi}\leq\frac{1}{\sqrt{1-\gamma^2}}\|\Pi_{D_\pi}v_\pi-v_\pi\|_{D_\pi}.$$
-
-The projection explains both the power and the limitation of linear TD: it finds a Bellman-consistent value representable by the chosen features, not necessarily the ordinary least-squares projection of the true value. Unlike the tabular proof in Part II, this argument must account for projection because a Bellman backup need not remain in the span of the features.
-
-### Feature Engineering
-
-Common basis functions for $\mathbf{x}(s)$:
-
-**Polynomials:** $x_i(s) = s^i$ or multivariate monomials. Simple but scale poorly.
-
-**Fourier basis:** $x_i(s) = \cos(i \pi s)$ for $s \in [0,1]$. Good for smooth functions.
-
-**Tile coding:** Overlay multiple offset grids (tilings) over the state space. Each tiling contributes one active feature (the tile containing $s$). Simple, effective, controllable resolution.
-
-```
-Tiling 1:       Tiling 2 (offset):
-+--+--+--+      +--+--+--+
-|  |  |  |       |  |  |  |
-+--+--+--+      +--+--+--+
-|  |●●|  |      |  |●|  |
-+--+--+--+      +--+--+--+
-
-State ● activates one tile in each tiling → sparse binary feature vector
-```
-
-![Tile coding overlays several offset grid tilings over the state space; a single state activates exactly one tile per tiling, producing a sparse binary feature vector with controllable resolution.](figures/03_tile_coding.png)
-
-**Radial basis functions:** $x_i(s) = \exp\left(-\frac{\|s - c_i\|^2}{2\sigma_i^2}\right)$ — smooth, localized bumps.
-
-### Semi-Gradient Methods
-
-When using bootstrapping targets (TD, SARSA), the gradient only accounts for the estimate being updated, not the target:
-
-$$\mathbf{w}_{t+1} = \mathbf{w}_t + \alpha \left[ R_{t+1} + \gamma \hat{v}(S_{t+1}; \mathbf{w}_t) - \hat{v}(S_t; \mathbf{w}_t) \right] \nabla_\mathbf{w} \hat{v}(S_t; \mathbf{w}_t)$$
-
-This is NOT true gradient descent (the target $R_{t+1} + \gamma \hat{v}(S_{t+1}; \mathbf{w})$ also depends on $\mathbf{w}$, but we treat it as fixed). Hence "semi-gradient."
-
-Semi-gradient methods work well in practice with linear approximation, but with nonlinear approximation (neural nets), convergence is not guaranteed.
-
-### The Deadly Triad
-
-Three ingredients that together can cause divergence:
-
-1. **Function approximation** — generalizing across states
-2. **Bootstrapping** — using estimates in targets (TD, not MC)
-3. **Off-policy learning** — learning about a different policy than the one generating data
-
-The three-way combination is a particularly important route to divergence, but this diagram is a **risk pattern**, not a necessary-and-sufficient safety theorem. For example, nonlinear approximation and bootstrapping can be unstable even on-policy, while carefully designed gradient-TD algorithms can remain stable with all three ingredients.
-
-![The deadly triad: function approximation, bootstrapping, and off-policy learning are each safe in pairs, but their triple intersection (red) carries the risk of divergence.](figures/03_deadly_triad.png)
-
-**Example (Baird's counterexample):** A 7-state MDP with linear function approximation where off-policy semi-gradient TD(0) diverges despite all standard conditions being met.
-
-**Mitigations:**
-- Use on-policy methods (eliminates #3)
-- Use MC returns (eliminates #2)
-- Gradient-TD methods (GTD, GTD2, TDC) — true gradient methods that converge even with all three
-- Emphatic-TD: reweights updates to correct for off-policy distribution
-
-### Neural Networks as Function Approximators
-
-Replace linear $\hat{v}(s; \mathbf{w}) = \mathbf{w}^\top \mathbf{x}(s)$ with a neural network $\hat{v}(s; \boldsymbol{\theta})$.
-
-Advantages:
-- Automatic feature construction (no manual engineering)
-- Can represent complex nonlinear value landscapes
-- Scales to high-dimensional inputs (images, etc.)
-
-Challenges:
-- Non-stationary targets → catastrophic forgetting
-- Correlated sequential data → poor gradient estimates
-- Bootstrapping + nonlinear approx → instability
-
-These challenges motivate the techniques in DQN.
+The first half considers prediction under a fixed policy. The DQN half considers discrete-action control with a neural action-value function. Whenever convergence is claimed, the relevant assumptions are stated explicitly.
 
 ---
 
-## 8. Deep Q-Networks (DQN) & Extensions
+## 7. Value Function Approximation
 
-### Plain English
+### Intuition first: replace memorization with generalization
 
-DQN (Mnih et al., 2015) was a breakthrough demonstration of deep RL on 49 Atari games from raw pixels. The same architecture and training recipe were used broadly, but a separate agent was trained for each game. The key contribution was not a new control principle—it remained Q-learning—but a set of stabilizers for neural function approximation.
+A table assigns an unrelated parameter to every state. That is ideal when the state space is small, but impossible when states are continuous, combinatorial, or represented by images.
 
-### Core DQN
+Function approximation replaces the table with
 
-Approximate $q_*(s,a) \approx Q(s,a; \boldsymbol{\theta})$ with a neural network.
+$$
+\hat v(s;w),
+$$
 
-Loss function:
+where one parameter vector $w\in\mathbb R^d$ determines values for many states. Updating one state can therefore change predictions at similar states.
 
-$$L(\boldsymbol{\theta}) = \frac12\mathbb{E}_{(s,a,r,s',d) \sim \mathcal{D}} \left[ \left( r + \gamma(1-d) \max_{a'} Q(s', a'; \boldsymbol{\theta}^-) - Q(s, a; \boldsymbol{\theta}) \right)^2 \right]$$
+This is the benefit and the danger:
 
-Gradient:
+- **benefit:** data from one state informs others;
+- **danger:** an erroneous update can damage many states at once.
 
-With the target treated as a stop-gradient and $\delta=y-Q(s,a;\theta)$,
+### Approximation objective
 
-$$\nabla_{\boldsymbol{\theta}} L = -\mathbb{E}\left[\delta\,\nabla_{\boldsymbol{\theta}}Q(s,a;\boldsymbol{\theta})\right],$$
+For a fixed policy $\pi$, suppose states are weighted by distribution $\mu$. A natural squared-value objective is
 
-so gradient descent gives the familiar semi-gradient update $\theta\leftarrow\theta+\alpha\delta\nabla_\theta Q$. Here $d=1$ only for a true terminal transition; time-limit truncations normally retain the bootstrap.
+$$
+\overline{\operatorname{VE}}(w)
+=
+\sum_s\mu(s)
+\left[v_\pi(s)-\hat v(s;w)\right]^2.
+$$
 
-Two critical stabilization techniques:
+In vector notation, with diagonal matrix $D_\mu$,
 
-### Experience Replay
+$$
+\overline{\operatorname{VE}}(w)
+=
+\|v_\pi-\hat v_w\|_{D_\mu}^2.
+$$
 
-Store transitions $(s, a, r, s')$ in a replay buffer $\mathcal{D}$ (capacity ~10⁶). Sample random minibatches for training.
+The weighting distribution matters. An approximation can be accurate on frequently visited states and poor elsewhere.
 
-Why it helps:
-- Breaks temporal correlations in sequential data
-- Each transition is reused many times (data efficiency)
-- Smooths over the data distribution (stabilizes learning)
+### Generic stochastic-gradient update
 
-### Target Networks
+If $U_t$ is a target for $v_\pi(S_t)$, the squared sample loss is
 
-Maintain a separate network $\boldsymbol{\theta}^-$ for computing targets. Update it slowly:
-- Hard update: copy $\boldsymbol{\theta} \to \boldsymbol{\theta}^-$ every $C$ steps
-- Soft update: $\boldsymbol{\theta}^- \leftarrow \tau \boldsymbol{\theta} + (1-\tau)\boldsymbol{\theta}^-$ each step (τ ≈ 0.005)
+$$
+\ell_t(w)
+=
+\frac12\left[U_t-\hat v(S_t;w)\right]^2.
+$$
 
-Why: if we use the same network for both prediction and target, the target keeps moving as we update — like a dog chasing its tail. The frozen target provides a stable regression target for $C$ steps.
+When the target is treated as fixed with respect to $w$,
 
-![DQN architecture: the online network maps states (or pixels) through convolutional and hidden layers to one Q-value per action, while an experience replay buffer supplies decorrelated minibatches and a separate, periodically-copied target network computes the TD target.](figures/03_dqn_architecture.png)
+$$
+w_{t+1}
+=
+w_t
++
+\alpha
+\left[U_t-\hat v(S_t;w_t)\right]
+\nabla_w\hat v(S_t;w_t).
+$$
+
+Different targets produce different algorithms.
+
+### Monte Carlo target
+
+With
+
+$$
+U_t=G_t,
+$$
+
+the target does not depend on the current parameters. The update is an ordinary stochastic gradient of squared return-prediction error:
+
+$$
+w_{t+1}
+=
+w_t
++
+\alpha
+\left[G_t-\hat v(S_t;w_t)\right]
+\nabla_w\hat v(S_t;w_t).
+$$
+
+The sampled return is noisy but does not contain a learned bootstrap estimate.
+
+### TD target and the semi-gradient
+
+TD uses
+
+$$
+U_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})\hat v(S_{t+1};w_t).
+$$
+
+The target depends on $w_t$. Semi-gradient TD intentionally ignores the derivative through the target:
+
+$$
+\boxed{
+w_{t+1}
+=
+w_t
++
+\alpha\delta_t
+\nabla_w\hat v(S_t;w_t),
+}
+$$
+
+where
+
+$$
+\delta_t
+=
+R_{t+1}
++
+\gamma(1-d_{t+1})\hat v(S_{t+1};w_t)
+-
+\hat v(S_t;w_t).
+$$
+
+It is called a **semi-gradient** because it differentiates only the prediction being corrected, not the bootstrap target.
+
+> [!NOTE]
+> Differentiating the squared TD error through both sides produces a residual-gradient method. That method optimizes a different objective and often has different variance and conditioning. The familiar TD update is not an accidental incomplete derivative.
+
+### Linear function approximation
+
+Let
+
+$$
+\hat v(s;w)=w^\top x(s),
+$$
+
+where $x(s)\in\mathbb R^d$ is a feature vector. Then
+
+$$
+\nabla_w\hat v(s;w)=x(s),
+$$
+
+and TD(0) becomes
+
+$$
+\boxed{
+w_{t+1}=w_t+\alpha\delta_t x(S_t).
+}
+$$
+
+Linear approximation is important because it separates representation from optimization. The features determine what can be represented; TD determines how the representable values are fitted.
+
+### Feature design
+
+Common choices include:
+
+- **one-hot features:** recover the tabular case;
+- **polynomial features:** simple global approximation, but poorly conditioned at high degree;
+- **Fourier features:** useful for smooth periodic or bounded domains;
+- **radial basis functions:** localized smooth responses;
+- **tile coding:** sparse binary features from overlapping discretizations;
+- **learned neural features:** flexible but harder to analyze.
+
+For radial basis functions,
+
+$$
+x_i(s)
+=
+\exp\left(-\frac{\|s-c_i\|^2}{2\sigma_i^2}\right).
+$$
+
+For tile coding, a state activates one feature per tiling. Nearby states share some, but not all, active features. This gives local generalization with sparse updates.
+
+### The projection view
+
+Let $X\in\mathbb R^{|\mathcal S|\times d}$ contain one feature row per state. The representable value functions form the column space
+
+$$
+\mathcal V_X=\{Xw:w\in\mathbb R^d\}.
+$$
+
+A Bellman backup $T^\pi(Xw)$ need not lie in this space. Linear TD therefore combines two operations:
+
+1. apply the Bellman operator;
+2. project back into the feature space.
+
+Let $D_\pi$ be the diagonal stationary-state distribution under the on-policy Markov chain, and let $\Pi_{D_\pi}$ be weighted least-squares projection onto $\mathcal V_X$. Under standard on-policy assumptions, linear TD converges to $w_{\mathrm{TD}}$ satisfying
+
+$$
+\boxed{
+Xw_{\mathrm{TD}}
+=
+\Pi_{D_\pi}T^\pi(Xw_{\mathrm{TD}}).
+}
+$$
+
+This is the **projected Bellman equation**.
+
+### What the projected fixed point means
+
+The TD solution is generally not
+
+$$
+\arg\min_w\|v_\pi-Xw\|_{D_\pi}^2,
+$$
+
+and it is generally not the minimizer of the unprojected Bellman residual
+
+$$
+\|Xw-T^\pi(Xw)\|_{D_\pi}^2.
+$$
+
+Instead, it is the representable value whose Bellman backup projects back to itself.
+
+A classical bound is
+
+$$
+\|Xw_{\mathrm{TD}}-v_\pi\|_{D_\pi}
+\leq
+\frac{1}{\sqrt{1-\gamma^2}}
+\|\Pi_{D_\pi}v_\pi-v_\pi\|_{D_\pi},
+$$
+
+under the assumptions of the linear on-policy analysis. The right-hand side is the unavoidable approximation error induced by the features, amplified by a discount-dependent factor.
+
+### Linear TD convergence conditions
+
+A standard convergence statement assumes:
+
+- a fixed policy inducing an ergodic Markov chain;
+- bounded rewards and features;
+- full column rank of $X$ on the relevant state distribution;
+- on-policy sampling;
+- per-visit Robbins-Monro step sizes.
+
+Then
+
+$$
+w_t\xrightarrow{\mathrm{a.s.}}w_{\mathrm{TD}}.
+$$
+
+Changing to off-policy sampling changes the weighting distribution and can destroy stability.
+
+### The deadly triad
+
+Three ingredients interact dangerously:
+
+1. **function approximation:** updates generalize across states;
+2. **bootstrapping:** targets contain current estimates;
+3. **off-policy learning:** the data distribution differs from the target-policy distribution.
+
+The triple combination can cause divergence even in simple linear problems.
+
+```mermaid
+flowchart TD
+    F[Function approximation] --> R[Instability risk]
+    B[Bootstrapping] --> R
+    O[Off-policy data] --> R
+    R --> D[Divergence or severe oscillation can occur]
+```
+
+The deadly triad is a warning pattern, not a necessary-and-sufficient theorem.
+
+- Some algorithms remain stable with all three ingredients, such as gradient-TD methods under their assumptions.
+- Nonlinear bootstrapping can be unstable even on-policy.
+- Removing one ingredient often helps but does not guarantee success in every implementation.
+
+### Why off-policy semi-gradient TD can diverge
+
+The mean linear TD update has the form
+
+$$
+\mathbb E[\Delta w]
+=
+\alpha(b-Aw).
+$$
+
+On-policy, the matrix $A$ has properties that yield a stable fixed point. Off-policy weighting can make the effective dynamics non-contractive; an update intended to reduce local error can increase the global parameter norm.
+
+Baird's counterexample provides a small seven-state MDP where off-policy linear semi-gradient TD diverges despite bounded features and rewards.
+
+### Mitigation families
+
+- use on-policy data;
+- remove bootstrapping with Monte Carlo targets;
+- constrain or regularize policy shift;
+- use gradient-TD algorithms such as GTD2 or TDC;
+- use emphatic weighting to correct state-distribution mismatch;
+- use target networks, replay controls, double estimators, and conservative objectives in deep control.
+
+These methods address different mechanisms; they are not interchangeable.
+
+### Neural value functions
+
+A neural network replaces hand-designed features with a learned representation:
+
+$$
+\hat v(s;\theta)=f_\theta(s).
+$$
+
+Advantages:
+
+- high representational capacity;
+- automatic feature learning;
+- compatibility with images and other high-dimensional observations.
+
+New difficulties:
+
+- the target moves as the network changes;
+- sequential samples are correlated;
+- one update changes predictions at many states;
+- optimization is nonconvex;
+- shared representations can couple actor and critic errors.
+
+DQN was successful because it combined Q-learning with stabilizers aimed directly at these problems.
+
+---
+
+## 8. Deep Q-Networks and Extensions
+
+### Intuition first: DQN is Q-learning with a stabilization system
+
+DQN approximates action values with a neural network:
+
+$$
+Q(s,a;\theta)\approx q_*(s,a).
+$$
+
+The control principle is still Q-learning. The breakthrough was a training architecture that made neural bootstrapping usable on high-dimensional observations.
+
+### DQN target and loss
+
+For transition $(s,a,r,s',d)$, define
+
+$$
+y
+=
+r+\gamma(1-d)\max_{a'}Q(s',a';\theta^-),
+$$
+
+where $\theta^-$ are target-network parameters.
+
+The regression loss is
+
+$$
+\boxed{
+L(\theta)
+=
+\frac12
+\mathbb E_{(s,a,r,s',d)\sim\mathcal D}
+\left[
+y-Q(s,a;\theta)
+\right]^2.
+}
+$$
+
+Treating $y$ as a stop-gradient,
+
+$$
+\nabla_\theta L
+=
+-\mathbb E
+\left[
+\delta\nabla_\theta Q(s,a;\theta)
+\right],
+$$
+
+where
+
+$$
+\delta=y-Q(s,a;\theta).
+$$
+
+Gradient descent therefore gives the semi-gradient update
+
+$$
+\theta\leftarrow\theta+\alpha\delta\nabla_\theta Q(s,a;\theta).
+$$
+
+### Experience replay
+
+A replay buffer stores transitions and samples minibatches approximately uniformly:
+
+$$
+(s,a,r,s',d)\sim\mathcal D.
+$$
+
+Replay helps by:
+
+- reducing short-range temporal correlation;
+- reusing expensive experience;
+- mixing data from multiple recent policies.
+
+It also introduces a new issue: the buffer is off-policy and potentially stale. Shuffling does not turn the underlying data into truly independent observations.
+
+### Target networks
+
+The target network $Q(\cdot,\cdot;\theta^-)$ changes more slowly than the online network.
+
+A hard update is
+
+$$
+\theta^-\leftarrow\theta
+\quad\text{every }C\text{ learner steps}.
+$$
+
+A soft update is
+
+$$
+\theta^-
+\leftarrow
+\tau\theta+(1-\tau)\theta^-.
+$$
+
+The target network reduces rapid feedback between a prediction and the label generated from that same prediction. It trades a moving target for a stale target.
+
+```mermaid
+flowchart LR
+    E[Environment transition] --> B[Replay buffer]
+    B --> O[Online network $Q_\theta$]
+    B --> T[Target network $Q_{\theta^-}$]
+    T --> Y[TD target]
+    O --> P[Current prediction]
+    Y --> L[Squared TD loss]
+    P --> L
+    L --> O
+    O -. periodic or soft copy .-> T
+```
+
+### Why the max causes overestimation
+
+Suppose each action-value estimate is
+
+$$
+\hat Q_a=Q_a+\varepsilon_a,
+$$
+
+with zero-mean noise. The action selected by $\arg\max_a\hat Q_a$ is more likely to have a positive error. Reusing the same noisy estimates to evaluate the selected action creates selection bias:
+
+$$
+\mathbb E\left[\max_a\hat Q_a\right]
+\geq
+\max_a Q_a.
+$$
+
+The problem is not that every Q estimate is biased upward. It is that maximizing preferentially selects positive noise.
 
 ### Double DQN
 
-**Problem:** Standard Q-learning overestimates values. The max operator uses the same values to both *select* and *evaluate* actions:
+Double DQN decouples selection and evaluation:
 
-$$\mathbb{E}[\max_a Q(s,a)] \geq \max_a \mathbb{E}[Q(s,a)]$$
+$$
+a^*
+=
+\arg\max_{a'}Q(s',a';\theta),
+$$
 
-(Jensen's inequality — max of noisy estimates is biased upward)
+$$
+\boxed{
+y_{\mathrm{DDQN}}
+=
+r+\gamma(1-d)Q(s',a^*;\theta^-).
+}
+$$
 
-**Fix:** Decouple selection and evaluation using two networks:
+- the online network selects the action;
+- the target network evaluates that action.
 
-$$Y_t^{DDQN} = R_{t+1} + \gamma Q\left(S_{t+1}, \arg\max_{a'} Q(S_{t+1}, a'; \boldsymbol{\theta}); \boldsymbol{\theta}^-\right)$$
+The networks are correlated, so the bias is reduced rather than mathematically eliminated.
 
-- Online network $\boldsymbol{\theta}$ selects the best action
-- Target network $\boldsymbol{\theta}^-$ evaluates that action
+### Dueling architecture
 
-### Dueling DQN
+Dueling networks decompose
 
-Decompose Q into two streams:
+$$
+Q(s,a)
+=
+V(s)+A(s,a)-\frac{1}{|\mathcal A|}\sum_{a'}A(s,a').
+$$
 
-$$Q(s, a; \boldsymbol{\theta}) = V(s; \boldsymbol{\theta}_V) + A(s, a; \boldsymbol{\theta}_A) - \frac{1}{|\mathcal{A}|}\sum_{a'} A(s, a'; \boldsymbol{\theta}_A)$$
+The subtraction resolves the non-identifiability
 
-- $V(s)$: how good is this state in general?
-- $A(s,a)$: how much better is action $a$ than average?
+$$
+V(s)+c,
+\qquad
+A(s,a)-c,
+$$
 
-The subtraction of mean advantages ensures identifiability (otherwise $V$ and $A$ are not unique).
+which would otherwise produce the same Q-values.
 
-**Why it helps:** In many states, the action doesn't matter much (you're far from any obstacle). The value stream can learn this without needing to figure out each action's Q. Learning "this state is bad regardless of action" is easier than learning "Q(s,left)=-50, Q(s,right)=-50, Q(s,up)=-50..."
+The architecture helps when many actions have similar effects and a strong state-value representation can be learned independently of action-specific differences.
 
-![Dueling architecture: shared feature layers split into a scalar value stream $V(s)$ and a per-action advantage stream $A(s,a)$, which recombine as $Q = V + (A - \overline{A})$ so the value of a state can be learned independently of the action.](figures/03_dueling_network.png)
+### Prioritized replay
 
-### Prioritized Experience Replay
+Prioritized experience replay samples transitions according to a priority such as
 
-Not all transitions are equally useful for learning. Prioritize transitions with high TD error:
+$$
+p_i=|\delta_i|+\varepsilon.
+$$
 
-$$p_i = |\delta_i| + \epsilon$$
+The sampling probability is
 
-Sampling probability:
+$$
+P(i)
+=
+\frac{p_i^\alpha}{\sum_jp_j^\alpha}.
+$$
 
-$$P(i) = \frac{p_i^\alpha}{\sum_k p_k^\alpha}$$
+Because this changes the training distribution, use importance weights
 
-- $\alpha = 0$: uniform sampling (standard replay)
-- $\alpha = 1$: full prioritization
+$$
+w_i
+=
+\left(\frac{1}{N P(i)}\right)^\beta,
+$$
 
-**Importance sampling correction** (because we've biased the sampling):
+often normalized within a minibatch.
 
-$$w_i = \left( \frac{1}{N} \cdot \frac{1}{P(i)} \right)^\beta$$
+Interpretation:
 
-β annealed from some initial value to 1 over training.
+- $\alpha=0$ gives uniform replay;
+- larger $\alpha$ concentrates updates on high-error samples;
+- $\beta\to1$ increases correction for the sampling bias.
 
-### Noisy Nets
+High TD error can indicate useful surprise, but also reward noise, outliers, or a broken target. Prioritization is therefore a data-allocation heuristic, not a proof that every selected sample is informative.
 
-Replace ε-greedy exploration with parametric noise in the network weights:
+### Multi-step targets
 
-$$y = (\mathbf{b} + \mathbf{W}x) + (\mathbf{b}_{noisy} \odot \epsilon^b + (\mathbf{W}_{noisy} \odot \epsilon^W) x)$$
+An $n$-step DQN target is
 
-The network learns when and where to explore. State-dependent exploration rather than random dithering.
+$$
+y_t^{(n)}
+=
+\sum_{k=0}^{n-1}\gamma^kR_{t+k+1}
++
+\gamma^n(1-d_{t+n})
+\max_aQ(S_{t+n},a;\theta^-).
+$$
 
-### Rainbow DQN
+Longer targets propagate rewards faster and reduce reliance on the bootstrap, while increasing variance and sensitivity to off-policy trajectory mismatch.
 
-Combines all six extensions:
-1. Double DQN
-2. Dueling architecture
-3. Prioritized replay
-4. Multi-step returns ($n$-step TD target)
-5. Distributional RL (C51 — learn full return distribution)
-6. Noisy nets
+### Distributional RL
 
-Together these components produced state-of-the-art Atari results at the time of publication. The original ablation shows that contributions are environment- and metric-dependent; it should not be read as a theorem that every component independently or monotonically helps.
+Instead of predicting only
 
-![Conceptual map of Rainbow: six extensions address distinct failure modes—selection bias, representation, replay allocation, backup depth, return uncertainty, and exploration. This is a schematic, not a quantitative reproduction of the paper's ablation.](figures/03_rainbow_ablation.png)
+$$
+Q(s,a)=\mathbb E[G_t\mid s,a],
+$$
 
-### Distributional RL (C51)
+distributional RL predicts a return distribution $Z(s,a)$.
 
-Instead of learning the expected return $Q(s,a) = \mathbb{E}[G_t]$, learn the full distribution of returns.
+For a fixed policy,
 
-Represent the distribution as a categorical over $N$ atoms $\{z_1, \ldots, z_N\}$:
+$$
+Z^\pi(s,a)
+\stackrel{D}{=}
+R_{t+1}
++
+\gamma(1-d_{t+1})Z^\pi(S_{t+1},A_{t+1}),
+$$
 
-$$Z(s,a) \approx \sum_{i=1}^N p_i(s,a) \, \delta_{z_i}$$
+where $A_{t+1}\sim\pi(\cdot\mid S_{t+1})$.
 
-For a fixed policy, the distributional Bellman equation is
+C51 represents the distribution using fixed atoms $z_1,\ldots,z_N$:
 
-$$Z^\pi(s,a) \stackrel{D}{=} R + \gamma(1-d)Z^\pi(S', A'), \qquad A'\sim\pi(\cdot\mid S').$$
+$$
+Z(s,a)
+\approx
+\sum_{i=1}^Np_i(s,a)\delta_{z_i}.
+$$
 
-Control variants specify how $A'$ is selected and project the shifted distribution back onto the fixed C51 atom support. Train by cross-entropy—equivalently, forward KL up to a target-dependent constant—between the projected target and the prediction.
+The shifted target distribution is projected back onto the fixed support, and the network is trained with cross-entropy.
 
-**Why learn distributions?** Even if you only use the mean for decisions, training on the full distribution gives richer gradients and better representations. It also enables risk-sensitive control.
+The distributional Bellman operator has elegant contraction properties for policy evaluation under suitable probability metrics. Control with greedy action selection is more delicate and should not inherit those guarantees automatically.
+
+### Noisy networks
+
+Noisy networks replace or supplement action-space dithering with parameter noise. A linear layer can be written
+
+$$
+y
+=
+(W+\Sigma_W\odot\varepsilon_W)x
++
+(b+\sigma_b\odot\varepsilon_b).
+$$
+
+Because one parameter sample affects many consecutive actions, exploration can be temporally coherent rather than independent random action noise.
+
+### Rainbow
+
+Rainbow combines six components:
+
+1. Double DQN;
+2. dueling architecture;
+3. prioritized replay;
+4. multi-step returns;
+5. distributional value learning;
+6. noisy-network exploration.
+
+The components intervene at different points:
+
+| Component | Primary intervention |
+|---|---|
+| Double DQN | Target selection bias |
+| Dueling | Representation |
+| Prioritized replay | Data sampling |
+| Multi-step returns | Backup depth |
+| Distributional RL | Prediction target |
+| Noisy networks | Exploration |
+
+The original ablations showed environment-dependent contributions. Rainbow is best taught as a systems composition, not as a theorem that every component helps every task.
+
+### DQN implementation checklist
+
+A credible DQN implementation should log or test:
+
+- terminal versus truncation masks;
+- replay-buffer warm-up and age distribution;
+- target-network update schedule;
+- exploration schedule;
+- reward clipping or scaling;
+- TD-error and Q-value distributions;
+- evaluation with exploration disabled;
+- several independent seeds.
+
+A high training return does not reveal whether the network is calibrated, whether the replay distribution is stale, or whether one seed was unusually lucky.
+
+---
+
+## Common misconceptions
+
+### “A neural network simply makes tabular Q-learning generalize”
+
+It also couples estimates, creates nonstationary regression targets, and turns exact asynchronous stochastic approximation into nonlinear optimization.
+
+### “Replay makes data i.i.d.”
+
+Replay randomizes minibatch order and reduces local correlation. It does not remove dependence created by shared trajectories, policies, environments, or replay-buffer selection.
+
+### “Target networks remove the deadly triad”
+
+They slow one feedback loop. DQN still combines function approximation, bootstrapping, and off-policy replay.
+
+### “Double DQN guarantees underestimation-free values”
+
+It reduces max-selection bias but can still overestimate or underestimate because the two networks are correlated and both are imperfect.
+
+---
+
+## Chapter summary
+
+Function approximation changes the problem from estimating independent table entries to finding a self-consistent approximation inside a restricted function class.
+
+The key equations are:
+
+$$
+\hat v(s;w)=w^\top x(s),
+$$
+
+$$
+w_{t+1}=w_t+\alpha\delta_t x(S_t),
+$$
+
+$$
+Xw_{\mathrm{TD}}=\Pi_{D_\pi}T^\pi(Xw_{\mathrm{TD}}),
+$$
+
+and
+
+$$
+y_{\mathrm{DQN}}
+=
+r+\gamma(1-d)\max_{a'}Q(s',a';\theta^-).
+$$
+
+The practical lesson is equally important: deep value learning is not one loss function. It is a coupled data, target, exploration, and optimization system.
 
 ---
 
 ## Knowledge check and exercises
 
-1. Explain why a semi-gradient ignores the derivative of its bootstrap target.
-2. Give one instability that is not fully described by the deadly triad.
-3. Derive the Double-DQN target and identify which network selects and which evaluates.
-4. **Implementation:** train DQN with and without replay and target networks; report terminal handling, seeds, and the resulting failure modes.
+### Conceptual
 
-**Primary readings:** Sutton and Barto, Chapters 9–11; Tsitsiklis and Van Roy (1997), “An Analysis of Temporal-Difference Learning with Function Approximation”; Mnih et al. (2015), “Human-level control through deep reinforcement learning”; van Hasselt et al. (2016), “Deep Reinforcement Learning with Double Q-learning”; Hessel et al. (2018), “Rainbow.”
+1. Why does one parameter update affect many states under function approximation?
+2. Explain the difference between the best least-squares approximation of $v_\pi$ and the projected Bellman fixed point.
+3. Give an instability involving nonlinear approximation and bootstrapping that is not fully summarized by the deadly triad slogan.
+4. Why can high TD error be a bad replay priority?
+5. Separate the roles of replay and target networks in DQN.
 
----
+### Derivations
 
-*Next: Part IV — Policy-Based Methods (directly optimizing the policy)*
+6. Derive the linear semi-gradient TD update.
+7. Write the normal equations for weighted least-squares projection onto $\operatorname{col}(X)$.
+8. Derive the Double-DQN target and label the selection and evaluation networks.
+9. Show why the dueling decomposition is non-identifiable without a centering constraint.
+10. Derive normalized importance weights for prioritized replay.
+
+### Implementation
+
+11. Compare linear Monte Carlo and linear TD on the same feature set. Report approximation error under the visitation distribution and under a uniform state distribution.
+12. Reproduce a small off-policy divergence example or a simplified Baird-style construction.
+13. Train DQN with four configurations: neither stabilizer, replay only, target network only, and both. Report failure modes rather than only final scores.
+14. Add Double DQN and inspect overestimation by comparing predicted Q-values with empirical returns.
+15. Run a replay-age ablation and report how stale data affects learning.
+
+### Primary readings
+
+- Sutton and Barto, *Reinforcement Learning: An Introduction*, Chapters 9–11.
+- John Tsitsiklis and Benjamin Van Roy, “An Analysis of Temporal-Difference Learning with Function Approximation” (1997).
+- Volodymyr Mnih et al., “Human-level control through deep reinforcement learning” (2015).
+- Hado van Hasselt, Arthur Guez, and David Silver, “Deep Reinforcement Learning with Double Q-learning” (2016).
+- Matteo Hessel et al., “Rainbow: Combining Improvements in Deep Reinforcement Learning” (2018).

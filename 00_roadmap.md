@@ -1,504 +1,331 @@
-# Reinforcement Learning — Ground-Up Learning Roadmap
-
-Status: **Complete draft; technical and pedagogical revision in progress**
-
-## How the course is organized
-
-This roadmap supports three reading paths:
-
-1. **Core RL:** Parts I–V, followed by the implementation material in Part VII.
-2. **Full graduate sequence:** Parts I–VII, then the statistical diagnosis and mitigation chapters in Parts IX–X.
-3. **LLM post-training and research:** Core RL through policy optimization, then Parts VIII–XI.
-
-The mathematical toolkit in Part VII is a just-in-time reference. Read its probability, importance-sampling, KL, and contraction sections when those ideas first appear rather than waiting until the end.
-
-Each chapter uses the same teaching pattern: learning objectives, plain-language intuition, formal assumptions and equations, worked examples, limitations, a short knowledge check, exercises, and primary readings. Claims labeled **theorem**, **empirical result**, **heuristic**, and **schematic** carry different levels of evidence.
-
-### Notation and evidence conventions
-
-- $R_{t+1}$ is the reward observed after action $A_t$; $G_t$ is the return from time $t$.
-- Lowercase $v_\pi,q_\pi$ denote mathematical value functions; uppercase $V,Q$ denote estimates or learned approximators when the distinction matters.
-- A terminal mask $d_{t+1}$ equals 1 only for a true terminal transition. Time-limit truncation is recorded separately and normally retains bootstrapping.
-- $\pi_{old}$ is the snapshot that collected a policy-optimization batch; a behavior policy $b$ or $\mu$ may be a more general data-collection policy; $\pi_{ref}$ is a regularization reference.
-- A theorem is stated with assumptions. An empirical result is tied to a paper, model, metric, and date. A heuristic has no general guarantee. A schematic figure carries no quantitative evidence.
-
----
-
-## Part I: Foundations
-
-### 1. Core Concepts & Problem Formulation
-- [ ] Agent, environment, state, action, reward
-- [ ] The RL loop: observation → action → reward → next state
-- [ ] Episodic vs. continuing tasks
-- [ ] Reward hypothesis
-- [ ] Exploration vs. exploitation tradeoff
-
-### 2. Markov Decision Processes (MDPs)
-- [ ] Markov property
-- [ ] Formal MDP definition (S, A, P, R, γ)
-- [ ] State transition dynamics
-- [ ] Discount factor γ — why and how
-- [ ] Partially Observable MDPs (POMDPs)
-
-### 3. Returns, Value Functions & Bellman Equations
-- [ ] Return (cumulative discounted reward)
-- [ ] State-value function V(s)
-- [ ] Action-value function Q(s,a)
-- [ ] Bellman expectation equation
-- [ ] Bellman optimality equation
-- [ ] Optimal policy π*
-- [ ] Matrix formulation and direct policy evaluation
-
----
-
-## Part II: Tabular Methods
-
-### 4. Dynamic Programming
-- [ ] Policy evaluation (iterative)
-- [ ] Policy improvement
-- [ ] Policy iteration
-- [ ] Value iteration
-- [ ] Limitations: requires full model of environment
-
-### 5. Monte Carlo Methods
-- [ ] First-visit vs. every-visit MC
-- [ ] MC prediction (estimating V or Q)
-- [ ] MC control (finding optimal policy)
-- [ ] Importance sampling (off-policy MC)
-- [ ] High variance; estimator-dependent finite-sample bias
-
-### 6. Temporal Difference Learning
-- [ ] TD(0) prediction
-- [ ] TD vs. MC vs. DP (the unifying view)
-- [ ] SARSA (on-policy TD control)
-- [ ] Q-Learning (off-policy TD control)
-- [ ] Expected SARSA
-- [ ] n-step TD methods
-- [ ] TD(λ) and eligibility traces
-
----
-
-## Part III: Function Approximation
-
-### 7. Value Function Approximation
-- [ ] Why tabular methods break in large/continuous spaces
-- [ ] Linear function approximation
-- [ ] Feature engineering / basis functions
-- [ ] Semi-gradient methods
-- [ ] The deadly triad (function approx + bootstrapping + off-policy)
-- [ ] Neural networks as function approximators
-
-### 8. Deep Q-Networks (DQN) & Extensions
-- [ ] Experience replay
-- [ ] Target networks
-- [ ] Double DQN
-- [ ] Dueling DQN
-- [ ] Prioritized experience replay
-- [ ] Noisy Nets
-- [ ] Rainbow DQN
-
----
-
-## Part IV: Policy-Based Methods
-
-### 9. Policy Gradient Methods
-- [ ] Why optimize the policy directly?
-- [ ] Policy parameterization (softmax, Gaussian)
-- [ ] The policy gradient theorem
-- [ ] REINFORCE algorithm
-- [ ] Variance reduction: baselines
-- [ ] Actor-Critic methods
-
-### 10. Advanced Policy Optimization
-- [ ] Advantage function A(s,a)
-- [ ] Generalized Advantage Estimation (GAE)
-- [ ] Trust Region Policy Optimization (TRPO)
-- [ ] Proximal Policy Optimization (PPO) — clipped & penalty versions
-- [ ] Natural policy gradients
-- [ ] Deterministic Policy Gradient (DPG) / DDPG
-- [ ] Twin Delayed DDPG (TD3)
-- [ ] Soft Actor-Critic (SAC) — maximum entropy RL
-
----
-
-## Part V: Model-Based RL
-
-### 11. Learning & Using World Models
-- [ ] Model-based vs. model-free tradeoffs
-- [ ] Dyna architecture (planning + learning)
-- [ ] Learned dynamics models
-- [ ] Model Predictive Control (MPC) with learned models
-- [ ] World Models (Ha & Schmidhuber)
-- [ ] MuZero / Dreamer family
-- [ ] When model-based helps: sample efficiency vs. model error
-
----
-
-## Part VI: Advanced Topics
-
-### 12. Exploration Strategies
-- [ ] ε-greedy, Boltzmann, UCB
-- [ ] Intrinsic motivation / curiosity-driven exploration
-- [ ] Count-based exploration
-- [ ] Random Network Distillation (RND)
-- [ ] Go-Explore
-
-### 13. Multi-Agent RL
-- [ ] Cooperative vs. competitive settings
-- [ ] Independent learners
-- [ ] Centralized training, decentralized execution (CTDE)
-- [ ] Communication in multi-agent systems
-- [ ] Self-play
-
-### 14. Hierarchical RL
-- [ ] Options framework
-- [ ] Goal-conditioned policies
-- [ ] Feudal networks
-- [ ] Sub-goal discovery
-
-### 15. Offline / Batch RL
-- [ ] Learning from fixed datasets (no interaction)
-- [ ] Distribution shift problem
-- [ ] Conservative Q-Learning (CQL)
-- [ ] Decision Transformer
-- [ ] Implicit Q-Learning (IQL)
-
-### 16. RL from Human Feedback (RLHF)
-- [ ] Reward modeling from preferences
-- [ ] PPO for language model alignment
-- [ ] Direct Preference Optimization (DPO)
-- [ ] Constitutional AI / RLAIF
-- [ ] Connections to your existing research
-
-### 17. Inverse RL & Imitation Learning
-- [ ] Behavioral cloning
-- [ ] DAgger
-- [ ] Maximum entropy IRL
-- [ ] Generative Adversarial Imitation Learning (GAIL)
-
----
-
-## Part VII: Practical & Mathematical Foundations
-
-### 18. Mathematical Toolkit
-- [ ] Probability & expectation refresher
-- [ ] Stochastic gradient descent & optimization
-- [ ] Importance sampling
-- [ ] KL divergence & entropy
-- [ ] Contraction mappings & fixed-point theorems
-
-### 19. Implementation & Debugging
-- [ ] Common RL pitfalls (reward shaping, hyperparameter sensitivity)
-- [ ] Reproducibility challenges
-- [ ] Key libraries: Gymnasium, Stable-Baselines3, CleanRL, RLlib
-- [ ] Debugging RL: reward curves, diagnostics, sanity checks
-- [ ] Compute considerations & scaling
-
----
-
-## Part VIII: RL in Large Language Models
-
-### 20. The RLHF Pipeline
-- [ ] Three-stage pipeline (SFT → RM → RL)
-- [ ] Token-level MDP formulation for LLMs
-- [ ] PPO adapted for language models
-- [ ] Reward model training (Bradley-Terry, Plackett-Luce)
-- [ ] Reward hacking & overoptimization (Goodhart's law)
-- [ ] Adaptive KL controllers
-
-### 21. Preference Optimization Without RL
-- [ ] Direct Preference Optimization (DPO)
-- [ ] Iterative / Online DPO
-- [ ] KTO, SimPO, ORPO
-- [ ] DPO vs PPO tradeoffs
-
-### 22. GRPO and RL for Reasoning
-- [ ] Group Relative Policy Optimization (GRPO)
-- [ ] DeepSeek-R1 / R1-Zero — emergent reasoning
-- [ ] OpenAI o1/o3 — test-time compute scaling
-- [ ] RLVR (RL with Verifiable Rewards)
-- [ ] DAPO reward design principles
-
-### 23. Process Reward Models vs Outcome Reward Models
-- [ ] PRM formulation & min-aggregation scoring
-- [ ] Let's Verify Step by Step (PRM800K)
-- [ ] Automated process supervision (Math-Shepherd, PRIME)
-- [ ] PRMs as potential-based reward shaping
-
-### 24. Self-Improvement and Iterative Training
-- [ ] STaR (Self-Taught Reasoner)
-- [ ] ReST-EM
-- [ ] V-STaR (verifier + generator co-training)
-- [ ] Quiet-STaR (thoughts at every token)
-
-### 25. MCTS and Search for LLM Reasoning
-- [ ] Tree of Thoughts
-- [ ] RAP (Reasoning via Planning)
-- [ ] rStar — mutual reinforcement
-- [ ] Practical MCTS for LLMs
-
-### 26. RL from Execution Feedback
-- [ ] CodeRL (actor-critic with unit tests)
-- [ ] RLTF (token-level rewards from tracebacks)
-- [ ] RLEF at scale (Llama 70B)
-
-### 27. Multi-Turn RL and Agentic Behavior
-- [ ] Multi-turn MDP formulation
-- [ ] ReAct framework
-- [ ] RL for tool use (AgentQ, ARCHER)
-- [ ] Connection to options framework
-
-### 28. Scaling Laws and Advanced Methods
-- [ ] RL compute scaling laws
-- [ ] RLHF vs SFT — when RL wins
-- [ ] SPIN (Self-Play Fine-Tuning)
-- [ ] Nash Learning from Human Feedback
-- [ ] Online vs offline RL for LLMs
-
-### 29. Reward Shaping for LLM Training
-- [ ] Composite reward design
-- [ ] Length penalties and normalization
-- [ ] Format rewards
-- [ ] Length-conditional advantage normalization
-
----
-
-## Part IX: Statistical Corner Cases in RL
-
-### 30. Why RL Statistics Are Hard
-- [ ] RL data is not iid
-- [ ] Policy gradients as noisy statistical estimators
-- [ ] Bias, variance, correlation, and proxy error
-
-### 31. Finite Samples, Correlation, and Stale Data
-- [ ] Effective sample size
-- [ ] Autocorrelated rollouts
-- [ ] PPO stale batches and ratio drift
-
-### 32. Bootstrapping Bias and the Critic
-- [ ] TD targets and critic error
-- [ ] n-step bias-variance tradeoff
-- [ ] Baselines vs. bootstrapped targets
-
-### 33. Off-Policy Evaluation and Importance Sampling Pathologies
-- [ ] Trajectory importance ratios
-- [ ] Effective sample size for weights
-- [ ] Support mismatch
-
-### 34. Variance Reduction in Policy Gradients
-- [ ] State-only baselines
-- [ ] Advantage normalization
-- [ ] Reward normalization side effects
-
-### 35. GAE: A Bias-Variance Knob, Not Magic
-- [ ] GAE definition and effective horizon
-- [ ] Choosing lambda
-- [ ] Time-limit and stale-value pitfalls
-
-### 36. Entropy, KL, and Support Mismatch
-- [ ] Entropy as support preservation
-- [ ] KL as policy drift control
-- [ ] Why PPO clipping is not a hard safety guarantee
-
-### 37. Nonstationarity and Distribution Shift
-- [ ] Replay buffers as mixtures of old policies
-- [ ] Target network staleness
-- [ ] Multi-agent and self-play nonstationarity
-
-### 38. Seed Sensitivity and Evaluation Uncertainty
-- [ ] Confidence intervals across seeds
-- [ ] Evaluation episode uncertainty
-- [ ] Checkpoint selection bias
-
-### 39. Reward Hacking, Goodhart Effects, and Policy Optimization Failures
-- [ ] Proxy reward optimization
-- [ ] Reward shaping corner cases
-- [ ] PPO and actor-critic failure modes
-
-### 40. Diagnostics Checklist
-- [ ] Training distribution diagnostics
-- [ ] Policy optimization diagnostics
-- [ ] Critic diagnostics
-- [ ] Evaluation diagnostics
-
-### 41. Intuition Summary
-- [ ] Statistical mental model for policy optimization
-- [ ] Practical trust checks for RL updates
-
----
-
-## Part X: Mitigating Statistical Problems in RL
-
-### 42. A Mitigation Taxonomy
-- [ ] Variance control
-- [ ] Distribution-shift control
-- [ ] Critic-error control
-- [ ] Honest evaluation
-
-### 43. Finite-Sample Noise and Correlated Trajectories
-- [ ] Independent rollout sources
-- [ ] Trajectory-level statistics
-- [ ] Sparse-reward and rare-event amplification
-
-### 44. Critic Error and Bootstrapping Bias
-- [ ] Double estimators
-- [ ] Clipped double Q and TD3
-- [ ] Target networks and critic ensembles
-- [ ] Offline critic pessimism
-
-### 45. Off-Policy Evaluation and Support Mismatch
-- [ ] Importance-sampling diagnostics
-- [ ] Weighted and truncated IS
-- [ ] Doubly robust OPE
-- [ ] Marginalized density-ratio methods
-- [ ] Fitted Q Evaluation
-
-### 46. Policy-Gradient Variance Reduction
-- [ ] State-only baselines
-- [ ] Action-dependent baselines
-- [ ] Q-Prop and control variates
-- [ ] Advantage normalization caveats
-
-### 47. GAE, Retrace, and V-Trace
-- [ ] GAE lambda tuning
-- [ ] Retrace off-policy corrections
-- [ ] V-trace for actor-learner lag
-
-### 48. Trust Regions, Entropy, and PPO Stabilization
-- [ ] TRPO and KL-constrained updates
-- [ ] PPO clipping limitations
-- [ ] Entropy regularization
-- [ ] PPO safeguards and diagnostics
-
-### 49. Replay, Nonstationarity, and Distribution Shift
-- [ ] Replay-buffer controls
-- [ ] Off-policy actor-critic corrections
-- [ ] Target network update schedules
-- [ ] Multi-agent and self-play evaluation
-
-### 50. Reliable Evaluation and Statistical Reporting
-- [ ] Multiple seeds and confidence intervals
-- [ ] Robust aggregate metrics
-- [ ] Paired comparisons and reporting checklists
-
-### 51. Reward Hacking and Goodhart Mitigations
-- [ ] Hold-out true-objective evaluation
-- [ ] KL constraints in RLHF
-- [ ] Reward-model ensembles
-- [ ] Pessimistic reward models
-- [ ] Reward tampering and causal design
-
-### 52. Practical Mitigation Protocol
-- [ ] Before-training checks
-- [ ] During-training diagnostics
-- [ ] After-training evaluation
-- [ ] Failure symptom triage
-
-### 53. Open Problems
-- [ ] PPO finite-sample guarantees
-- [ ] Advantage normalization theory
-- [ ] Offline RL pessimism calibration
-- [ ] Reward-model uncertainty
-- [ ] Affordable robust evaluation
-
-### 54. Intuition Summary
-- [ ] Mitigation tradeoffs
-- [ ] Bias-variance-distribution-shift mental model
-
----
-
-## Part XI: Selected 2026 Signals in Trustworthy RL and LLM Post-Training
-
-### 55. Source Availability and Evidence Boundaries
-- [ ] ICML 2026 public accepted-paper sources
-- [ ] NeurIPS 2026 availability caveat
-- [ ] Direct evidence vs. synthesis
-
-### 56. What the 2026 RL Signals Say
-- [ ] RL for LLM post-training
-- [ ] Long-horizon tool-use agents
-- [ ] Offline RL, preference RL, and OPE
-- [ ] Scalable critics and reward models
-- [ ] Model-based adaptation and MARL robustness
-
-### 57. How to Turn These Signals into Research Problems
-- [ ] Statistical failure mode
-- [ ] Controlled failure case
-- [ ] Stress-test design
-- [ ] Budget-matched evaluation
-
-### 58. Judge-Robust RL for Non-Verifiable Tasks
-- [ ] Reward confounding
-- [ ] Factorized reward models
-- [ ] Uncertainty-aware policy optimization
-- [ ] Human and judge-robust evaluation
-
-### 59. Long-Horizon Tool-Use RL without Brittle Step Rewards
-- [ ] Trajectory-invariant execution rewards
-- [ ] Verifier-backed subgoal automata
-- [ ] Tool-schema drift and recovery
-
-### 60. Compute-Aware RLVR and GRPO
-- [ ] Difficulty-aware prompt scheduling
-- [ ] Rollout allocation
-- [ ] Replay staleness
-- [ ] Diversity preservation under fixed compute
-
-### 61. Useful Textual Feedback, Not Just Plausible Textual Feedback
-- [ ] Feedback utility vs. feedback correctness
-- [ ] Bilevel critic training
-- [ ] Counterfactual policy-improvement labels
-
-### 62. Semi-Supervised Preference RL with Segment-Level Credit Assignment
-- [ ] Pseudo-preference labels
-- [ ] Segment-level advantages
-- [ ] Label-noise and confidence filtering
-
-### 63. OPE under MNAR Rewards, Partial Observability, and Shift
-- [ ] Reward-dependent missingness
-- [ ] Shadow variables and bridge functions
-- [ ] Sensitivity intervals
-- [ ] Deployment-shift robustness
-
-### 64. Self-Diagnosing World Models under Dynamics Shift
-- [ ] Latent dynamics geometry
-- [ ] Model uncertainty and value inconsistency
-- [ ] Rollout truncation and fallback policies
-
-### 65. Vulnerability-Aware MARL and Agent Orchestration
-- [ ] Vulnerable-agent identification
-- [ ] Counterfactual orchestration rewards
-- [ ] CVaR and worst-case partner failure
-
-### 66. Scalable Critics and Reward Models
-- [ ] Transformer critic attention collapse
-- [ ] Deployment-weighted reward calibration
-- [ ] Policy-induced critic/reward error
-
-### 67. RL-Before-SFT and Mixed RL/SFT Schedules
-- [ ] Pipeline order as an optimization variable
-- [ ] Capability retention
-- [ ] Schedule evaluation under fixed compute
-
-### 68. Research Triage
-- [ ] Short-runway projects
-- [ ] High-upside research programs
-- [ ] Project selection criteria
-
-### 69. Key References
-- [ ] Venue availability sources
-- [ ] ICML 2026 RL papers
-- [ ] NeurIPS 2026 preprints and recent arXiv trend papers
-
----
-
-## How to Use This Roadmap
-
-1. Pick one of the three reading paths above; the entire document is not strictly linear.
-2. Treat the checkboxes as a syllabus coverage list, not as a claim of mastery.
-3. Complete the knowledge checks, derivations, and implementation exercises rather than only reading the prose.
-4. Cross-reference with `RL_deepreport.md` and `failure_density_policy_optimization.md` for connections to your research.
-
----
-
-*Last updated: 2026-07-12*
+# Reinforcement Learning — Course Roadmap
+
+## 1. What this course is trying to teach
+
+Reinforcement learning is often presented as a catalog of algorithms. That presentation is useful for implementation, but it hides the deeper structure. The same few questions recur in nearly every RL method:
+
+- What random quantity are we trying to estimate?
+- Which distribution generated the data?
+- Where does bootstrapping enter?
+- What controls exploration and policy drift?
+- Which theorem applies, and which part of the method is only a heuristic?
+- How do we know that an apparent improvement is not noise, distribution shift, or reward exploitation?
+
+The course therefore has two parallel goals:
+
+1. **Algorithmic fluency:** derive and implement the main families of RL methods.
+2. **Statistical judgment:** understand when their estimates are trustworthy.
+
+By the end, a strong student should be able to read a modern RL paper and reconstruct its problem formulation, objective, estimator, assumptions, failure surface, and evaluation protocol.
+
+## 2. The conceptual spine
+
+The course is organized around a sequence of increasingly difficult approximations.
+
+```mermaid
+flowchart LR
+    A[Exact finite MDP] --> B[Sampled returns]
+    B --> C[Bootstrapped value estimates]
+    C --> D[Function approximation]
+    D --> E[Direct policy optimization]
+    E --> F[Learned models and planning]
+    F --> G[Offline, multi-agent, hierarchical, and LLM settings]
+    G --> H[Statistical diagnosis and mitigation]
+
+    A -. Bellman equations .-> C
+    C -. critic .-> E
+    D -. learned representations .-> F
+    H -. audits every stage .-> A
+```
+
+A useful way to remember the progression is:
+
+$$
+\text{exact expectation}
+\longrightarrow
+\text{sample estimate}
+\longrightarrow
+\text{bootstrap}
+\longrightarrow
+\text{generalization}
+\longrightarrow
+\text{distribution shift}.
+$$
+
+Every arrow buys scalability and introduces a new source of error.
+
+## 3. Reading paths
+
+### Core RL track
+
+Read Parts I–V, then the implementation half of Part VII.
+
+This path covers:
+
+- MDPs and Bellman equations;
+- dynamic programming, Monte Carlo, and TD learning;
+- value-function approximation and DQN;
+- policy gradients, PPO, and SAC;
+- model-based RL and planning.
+
+### Full graduate track
+
+Read Parts I–VII, then Parts IX–X.
+
+This adds:
+
+- exploration, multi-agent RL, hierarchy, offline RL, imitation, and inverse RL;
+- the mathematical toolkit needed to audit derivations;
+- statistical failure modes and mitigation protocols.
+
+### LLM post-training track
+
+Read Parts I–IV, the KL and importance-sampling material in Part VII, then Part VIII and Parts IX–X.
+
+This path emphasizes:
+
+- sequence generation as decision making;
+- KL-regularized policy optimization;
+- preference modeling and DPO;
+- GRPO and verifiable rewards;
+- process reward models, search, and multi-turn agents;
+- reward overoptimization and evaluation uncertainty.
+
+## 4. Course-wide notation
+
+| Symbol | Meaning |
+|---|---|
+| $S_t$ | state at time $t$ |
+| $A_t$ | action selected at time $t$ |
+| $R_{t+1}$ | reward observed after taking $A_t$ |
+| $G_t$ | return from time $t$ onward |
+| $\gamma$ | discount factor |
+| $\pi(a\mid s)$ | policy probability or density |
+| $v_\pi(s)$ | true state-value function under policy $\pi$ |
+| $q_\pi(s,a)$ | true action-value function under policy $\pi$ |
+| $V,Q$ | estimates or learned approximations when the distinction matters |
+| $d_{t+1}$ | indicator for a true terminal transition |
+| $\pi_{\mathrm{old}}$ | policy snapshot that collected an optimization batch |
+| $b$ or $\mu$ | behavior policy that generated data |
+| $\pi_{\mathrm{ref}}$ | fixed reference policy used for regularization |
+| $\rho_t$ | probability ratio between target and behavior policies |
+
+> [!WARNING]
+> A time-limit truncation is not automatically a terminal state. In most continuing-task formulations, truncation retains a bootstrap term; a true terminal transition does not.
+
+## 5. Evidence labels
+
+The course distinguishes four kinds of statements.
+
+| Label | Meaning |
+|---|---|
+| **Theorem** | A mathematical claim with explicit assumptions |
+| **Derivation** | Algebraic or probabilistic reasoning from stated definitions |
+| **Empirical result** | A measurement tied to a particular paper, implementation, task, and metric |
+| **Heuristic** | A practical technique without a general guarantee |
+
+A fifth label, **schematic**, is used for diagrams or toy curves that illustrate a mechanism without claiming measured values.
+
+This distinction matters because deep RL often mixes a theoretically motivated objective with several empirically essential implementation choices. The complete method is the objective plus the data-collection protocol, estimator, optimizer, regularization, diagnostics, and evaluation design.
+
+## 6. How to study each chapter
+
+Use four passes rather than reading linearly once.
+
+### Pass 1: verbal model
+
+Explain the algorithm without equations. Identify:
+
+- what information it uses;
+- what it predicts or optimizes;
+- whether it needs a model;
+- whether it bootstraps;
+- whether it is on-policy or off-policy.
+
+### Pass 2: mathematical model
+
+Write the objective, target, or fixed-point equation from memory. State the distribution under every expectation.
+
+### Pass 3: estimator audit
+
+Ask:
+
+- Is the estimator unbiased?
+- If biased, what reduces the bias?
+- What controls variance?
+- What support assumption is required?
+- Which quantities are learned and therefore moving?
+
+### Pass 4: implementation audit
+
+Check:
+
+- terminal versus truncation handling;
+- data freshness and replay age;
+- target-network or reference-policy updates;
+- gradient, ratio, entropy, and KL diagnostics;
+- seed- and task-level uncertainty.
+
+## 7. Chapter map
+
+### Part I — Foundations
+
+Builds the language of sequential decision making:
+
+- agent, environment, state, action, reward, and horizon;
+- Markov property and state design;
+- MDPs and POMDPs;
+- returns, value functions, and Bellman equations;
+- direct policy evaluation as a linear system.
+
+### Part II — Tabular methods
+
+Introduces the central backup mechanisms:
+
+- full expected backups in dynamic programming;
+- complete sampled returns in Monte Carlo;
+- sampled bootstrapped targets in TD learning;
+- SARSA, Q-learning, Expected SARSA, $n$-step methods, and eligibility traces.
+
+### Part III — Function approximation
+
+Explains what changes when a table is replaced by a parameterized function:
+
+- linear value approximation;
+- projected Bellman equations;
+- semi-gradients and the deadly triad;
+- DQN, replay, target networks, Double DQN, dueling networks, and distributional RL.
+
+### Part IV — Policy-based methods
+
+Derives direct policy optimization:
+
+- score-function gradients and REINFORCE;
+- baselines, advantages, and actor-critic;
+- GAE, natural gradients, TRPO, and PPO;
+- deterministic policy gradients, TD3, and SAC.
+
+### Part V — Model-based RL
+
+Studies learned or known environment models:
+
+- Dyna and synthetic planning updates;
+- model-predictive control and CEM;
+- compounding model error and uncertainty;
+- latent world models, MuZero, and Dreamer.
+
+### Part VI — Advanced topics
+
+Surveys major problem families:
+
+- directed exploration and intrinsic motivation;
+- multi-agent stochastic games and CTDE;
+- hierarchical RL and options;
+- offline RL and support mismatch;
+- RLHF as preference-based policy optimization;
+- imitation learning and inverse RL.
+
+### Part VII — Mathematical and practical foundations
+
+Provides a just-in-time reference for:
+
+- conditional expectation, variance, and stochastic approximation;
+- importance sampling, entropy, and KL;
+- contractions and fixed points;
+- implementation tests, debugging, reproducibility, and experiment design.
+
+### Part VIII — RL in large language models
+
+Treats language generation as a sequence decision problem:
+
+- SFT, reward modeling, and KL-regularized RLHF;
+- DPO and related preference objectives;
+- GRPO, RLVR, and reasoning policies;
+- process versus outcome feedback;
+- search, execution feedback, and multi-turn agents.
+
+### Part IX — Statistical corner cases
+
+Diagnoses why mathematically valid updates can be empirically misleading:
+
+- temporal dependence and effective sample size;
+- critic bias and bootstrap error;
+- importance-weight collapse and support mismatch;
+- stale data, nonstationarity, seed sensitivity, and checkpoint selection;
+- reward hacking and Goodhart effects.
+
+### Part X — Mitigation
+
+Connects each failure mode to candidate safeguards:
+
+- independent data sources and robust aggregation;
+- double estimators, target networks, ensembles, and pessimism;
+- doubly robust OPE, FQE, Retrace, and V-trace;
+- trust regions, entropy, KL monitoring, and PPO early stopping;
+- hold-out objectives and statistically honest reporting.
+
+### Part XI — Research frontier and capstone design (planned extension)
+
+The uploaded roadmap included an outline for a research-frontier chapter, but no corresponding Part XI source chapter was supplied. The outline is retained as an optional extension rather than filled with unsupported claims.
+
+A future, date-stamped Part XI should cover:
+
+- source availability and evidence boundaries for current papers;
+- judge-robust RL for tasks without deterministic verifiers;
+- long-horizon tool-use learning without brittle step rewards;
+- compute-aware rollout allocation for RLVR and group-relative methods;
+- useful textual feedback and counterfactual policy-improvement labels;
+- semi-supervised preference learning with segment-level credit;
+- off-policy evaluation under missing-not-at-random rewards, partial observability, and deployment shift;
+- self-diagnosing world models under dynamics shift;
+- vulnerability-aware multi-agent orchestration;
+- scalable critics and reward models under policy-induced distribution shift;
+- mixed RL/SFT schedules and capability retention;
+- research triage using failure cases, kill criteria, and budget-matched evaluation.
+
+Any such survey should state its evidence cutoff and re-verify venue status, model versions, and benchmark protocols before publication.
+
+## 8. Suggested 14-week schedule
+
+| Week | Main topics | Suggested deliverable |
+|---|---|---|
+| 1 | RL formulation, MDPs, returns | Model a real decision problem as an MDP |
+| 2 | Bellman equations and matrix evaluation | Solve a small MDP two ways |
+| 3 | Dynamic programming | Policy iteration and value iteration lab |
+| 4 | Monte Carlo and TD | Compare MC and TD estimation error |
+| 5 | SARSA, Q-learning, $n$-step methods | Cliff-walking experiment with uncertainty bands |
+| 6 | Function approximation and DQN | DQN stabilizer ablation |
+| 7 | Policy gradient theorem and actor-critic | REINFORCE baseline experiment |
+| 8 | GAE, TRPO, PPO | PPO diagnostic report |
+| 9 | TD3, SAC, model-based RL | Continuous-control comparison |
+| 10 | Exploration, hierarchy, MARL | Survey presentation with formal problem statement |
+| 11 | Offline RL, imitation, inverse RL | Support-mismatch stress test |
+| 12 | RL for LLMs | Derive DPO and implement a toy preference objective |
+| 13 | Statistical corner cases | Reanalyze an earlier result with seed-level uncertainty |
+| 14 | Mitigation and research design | Pre-registered final project proposal |
+
+## 9. Assessment philosophy
+
+A complete answer in this course has four layers:
+
+1. **Definition:** what object is being computed?
+2. **Derivation:** why does the equation follow?
+3. **Assumptions:** when is the claim valid?
+4. **Diagnosis:** what would failure look like in data or logs?
+
+An implementation that obtains a high return but cannot answer these questions is not yet a complete scientific result.
+
+## 10. Capstone standard
+
+A strong final project should contain:
+
+- a formal problem statement and estimand;
+- at least one simple baseline and one strong baseline;
+- a budget-matched comparison;
+- a prespecified primary metric;
+- independent training seeds and evaluation episodes;
+- a mechanism-focused ablation;
+- uncertainty intervals at the correct experimental level;
+- a discussion of support, drift, critic error, and reward validity.
+
+The objective is not merely to make an agent score higher. It is to make a claim about why it improved and how much confidence that claim deserves.

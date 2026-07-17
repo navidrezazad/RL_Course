@@ -1,1053 +1,1688 @@
-# Part IX: Statistical Corner Cases in RL
-
----
+# Part IX — Statistical Corner Cases in Reinforcement Learning
 
 ## Learning objectives
 
-By the end of this chapter, you should be able to diagnose an RL result in terms of bias, variance, dependence, support, nonstationarity, proxy error, and evaluation uncertainty; distinguish a state-only baseline from a bootstrapped target; and choose diagnostics that could falsify a proposed explanation.
+By the end of this chapter, you should be able to:
 
-**Prerequisites:** Parts II, IV, and the probability/importance-sampling material in Part VII.
+- analyze an RL result in terms of estimand, data distribution, estimator, and feedback loop;
+- distinguish bias, variance, temporal dependence, support mismatch, and nonstationarity;
+- derive how critic error enters a bootstrapped advantage estimate;
+- diagnose importance-weight collapse using effective sample size;
+- explain why PPO clipping does not create a global trust region;
+- separate within-policy evaluation noise from between-seed training variability;
+- identify checkpoint-selection and reward-selection bias;
+- choose diagnostics that could falsify a proposed explanation for training failure.
 
-## Overview
+### Prerequisites
 
-Most RL algorithms are easy to write down and hard to trust.
+Parts II, IV, VII, and the RLHF material in Part VIII where relevant.
 
-The earlier chapters introduced the main tools: value functions, TD learning, function approximation, policy gradients, actor-critic methods, GAE, TRPO, PPO, entropy bonuses, KL penalties, offline RL, and RLHF. This chapter asks a different question:
+---
 
-**What goes wrong statistically when the equations are correct?**
+## Overview: RL is estimation inside a feedback loop
 
-RL data is not iid. Samples are correlated across time. The data distribution changes as the policy changes. Bootstrapped targets use predictions as labels. Off-policy corrections multiply probability ratios across long horizons. Evaluation itself is noisy. A single lucky seed can look like a breakthrough. A reward proxy can improve while the real objective gets worse.
+An RL algorithm is not merely optimizing a fixed loss on a fixed dataset.
 
-This chapter is about those corner cases.
+1. The current policy generates data.
+2. An estimator converts the data into a learning signal.
+3. The optimizer changes the policy.
+4. The changed policy changes the next data distribution.
+5. Learned critics, models, or rewards may also change the targets.
+
+```mermaid
+flowchart LR
+    P[Current policy] --> D[Correlated trajectory data]
+    D --> E[Return / critic / reward estimator]
+    E --> U[Optimization update]
+    U --> P
+    P -->|changes state-action distribution| D
+    U -->|changes critic or reward fit| E
+```
+
+A method can have a correct equation and still fail because the finite-sample estimator, data coverage, target network, or evaluation protocol is unreliable.
 
 ---
 
 ## 30. Why RL Statistics Are Hard
 
-### Plain English
+### Start with four questions
 
-In supervised learning, the usual idealized setup is:
+For any reported RL number, ask:
 
-1. Sample $(x_i, y_i)$ independently from a fixed data distribution
-2. Fit a model $f_\theta(x_i)$ to $y_i$
-3. Evaluate on held-out iid data
+1. **What is the estimand?**
+2. **What data were collected, and by which policy?**
+3. **What estimator maps those data to the reported number or update?**
+4. **How does using the estimator change future data?**
 
-RL breaks almost every part of that story.
+These questions prevent many category errors.
 
-In RL:
+### Example estimands
 
-1. The current policy samples trajectories
-2. The sampled trajectories determine the update
-3. The update changes the policy
-4. The changed policy changes which states are visited
-5. The critic changes the training targets
-6. The next batch comes from a different distribution
+- expected return of a fixed final policy;
+- average return across independently trained policies;
+- learning-curve area under a fixed interaction budget;
+- success probability under a test distribution;
+- target-policy value from logged behavior data;
+- human utility of an RLHF policy rather than reward-model score.
 
-So an RL learner is not just fitting a model. It is changing the data-generating process that produces its future data.
+These are different quantities and require different independent units.
 
-### The Policy Gradient Estimator Is a Random Object
+### The policy-gradient estimator is random
 
-A typical policy-gradient update uses an estimator like:
+A typical batch estimator is
 
-$$\hat{g} = \frac{1}{N}\sum_{i=1}^N \sum_{t=0}^{T_i-1} \nabla_\theta \log \pi_\theta(A_t^{(i)} \mid S_t^{(i)}) \, \hat{A}_t^{(i)}$$
+$$
+\widehat g
+=
+\frac1N
+\sum_{i=1}^N
+\sum_{t=0}^{T_i-1}
+\nabla_\theta
+\log\pi_\theta
+\left(A_t^{(i)}\mid S_t^{(i)}\right)
+\widehat A_t^{(i)}.
+$$
 
-This estimator is random because of:
+It varies because of:
 
-- Random initial states
-- Stochastic actions
-- Stochastic transitions
-- Stochastic rewards
-- Finite trajectory count
-- Bootstrapped critic errors
-- Minibatch sampling
-- Optimizer noise
-- Random initialization
-- Environment seed
+- initial-state randomness;
+- stochastic actions;
+- stochastic transitions and rewards;
+- finite trajectory count;
+- critic estimation error;
+- minibatch order;
+- network initialization;
+- optimizer state;
+- environment and system scheduling.
 
-A learner often says:
+Calling this “the gradient” hides that it is a noisy, often biased estimate of a policy-improvement direction.
 
-> PPO is unstable on this environment.
+### Main statistical failure modes
 
-A more statistical statement is often:
+| Failure source | Where it enters | Typical symptom |
+|---|---|---|
+| finite-sample noise | rollouts and evaluation | jagged or seed-sensitive results |
+| temporal dependence | consecutive transitions | nominal batch larger than effective information |
+| bootstrapping bias | critic or Q target | confidently wrong values |
+| max-selection bias | greedy target or actor | Q overestimation |
+| off-policy mismatch | replay or logged data | large ratios and unsupported actions |
+| nonstationarity | changing policy, model, reward, opponents | loss falls while performance changes unpredictably |
+| function approximation | generalization away from data | hallucinated values |
+| normalization effects | batch-relative targets | update depends strongly on batch composition |
+| checkpoint selection | choose best noisy checkpoint | optimistic reported score |
+| reward misspecification | optimize proxy | reward rises while intended behavior worsens |
 
-> The gradient estimator has high variance, the critic is biased, the policy distribution is drifting, and the evaluation confidence interval is wider than the claimed improvement.
+### Bias and variance are not moral categories
 
-### Sources of Statistical Error
+For estimator $\widehat\mu$,
 
-| Source | Where it enters | Typical symptom |
-|--------|-----------------|-----------------|
-| Finite-sample noise | Few trajectories or rare events | Reward curve jumps around |
-| Temporal correlation | Consecutive states are similar | Batch looks larger than it really is |
-| Bootstrapping bias | TD target uses learned value | Critic confidently wrong |
-| Off-policy mismatch | Data from old or different policy | Importance weights explode |
-| Function approximation | Generalization outside data | Q-values hallucinate |
-| Nonstationarity | Policy and target keep changing | Loss improves while return collapses |
-| Seed sensitivity | Different initialization/exploration | One seed succeeds, others fail |
-| Reward misspecification | Proxy differs from true goal | Agent exploits loopholes |
-| Evaluation noise | Few eval episodes/seeds | False algorithmic conclusions |
+$$
+\operatorname{MSE}(\widehat\mu)
+=
+\operatorname{Var}(\widehat\mu)
++
+\operatorname{Bias}(\widehat\mu)^2.
+$$
 
-### Central Mental Model
+A small deliberate bias can be useful if it removes catastrophic variance. Clipped importance weights, weighted IS, GAE, target networks, and pessimistic critics all move error rather than eliminating it.
 
-RL algorithms are not just optimization algorithms.
+The relevant question is:
 
-They are **statistical estimators inside a feedback loop**.
+> Is the resulting tradeoff reliable enough for this data, horizon, and decision?
 
-| Question | Statistical name | RL example |
-|----------|------------------|------------|
-| Is the estimator pointing in the right direction? | Bias | Bootstrapped advantage bias |
-| How noisy is the direction? | Variance | REINFORCE return variance |
-| How much independent data do we really have? | Effective sample size | Correlated rollout timesteps |
-| Are we evaluating the policy we trained? | Distribution shift | Stale PPO batches, replay buffers |
-| Did we optimize the right objective? | Proxy error | Reward hacking, Goodhart effects |
+### Optimization error versus statistical error
+
+Suppose a loss is minimized accurately. The resulting policy can still be poor because:
+
+- the loss used biased targets;
+- the dataset lacked support;
+- the reward was misspecified;
+- the selected checkpoint benefited from noise;
+- the policy shifted beyond the evaluator's validity.
+
+Better optimization solves the specified finite-sample problem more exactly. It can therefore amplify misspecification.
 
 ---
 
 ## 31. Finite Samples, Correlation, and Stale Data
 
-### Plain English
+### Nominal sample count is not information count
 
-A PPO run might collect:
+A PPO rollout might contain
 
-$$64 \text{ environments} \times 2048 \text{ steps} = 131{,}072 \text{ transitions}$$
+$$
+64\times2048=131{,}072
+$$
 
-That sounds like a huge batch.
+transitions. Consecutive transitions within an environment are correlated, and environments may share dynamics, reset distributions, or curriculum.
 
-But those transitions are not independent. Consecutive states in the same episode are correlated. Environments may share simulator dynamics, reset distributions, or curricula. If rewards are sparse, most timesteps contain little information about the final outcome.
+The batch is useful for optimization, but it is not equivalent to 131,072 independent experiments.
 
-The true amount of information may be much smaller than the raw transition count.
+### Effective sample size under autocorrelation
 
-### Effective Sample Size
+For a stationary scalar process with variance $\sigma^2$ and autocorrelations $\rho_k$,
 
-For iid samples $X_1, \ldots, X_n$ with variance $\sigma^2$:
+$$
+\operatorname{Var}(\bar X_n)
+\approx
+\frac{\sigma^2}{n}
+\left(
+1+2\sum_{k=1}^{\infty}\rho_k
+\right).
+$$
 
-$$\text{Var}(\bar{X}) = \frac{\sigma^2}{n}$$
+Define
 
-For a scalar, stationary sequence with a well-defined integrated autocorrelation time:
+$$
+\boxed{
+n_{\mathrm{eff}}
+\approx
+\frac{n}
+{1+2\sum_{k=1}^{\infty}\rho_k}.
+}
+$$
 
-$$\text{Var}(\bar{X}) \approx \frac{\sigma^2}{n}\left(1 + 2\sum_{k=1}^{\infty} \rho_k\right)$$
+This is a diagnostic approximation requiring stationarity and a meaningful truncation of the autocorrelation sum.
 
-where $\rho_k$ is the autocorrelation at lag $k$.
+### Numerical example
 
-Define the approximate effective sample size:
+Let
 
-$$n_{\text{eff}} = \frac{n}{1 + 2\sum_{k=1}^{\infty} \rho_k}$$
+$$
+\rho_k=0.9^k.
+$$
 
-If samples are positively correlated, then $n_{\text{eff}}\ll n$. In practice the infinite sum must be truncated or modeled, and the estimate can be unstable; this is a diagnostic approximation, not an exact sample count for an arbitrary RL batch.
+Then
 
-### Numerical Sanity Check
+$$
+\sum_{k=1}^{\infty}\rho_k
+=
+\frac{0.9}{1-0.9}=9.
+$$
 
-Suppose a rollout batch has $n=131{,}072$ timesteps, but the autocorrelation decays like:
+The variance inflation factor is
 
-$$\rho_k = 0.9^k$$
+$$
+1+2(9)=19.
+$$
 
-Then:
+For $n=131{,}072$,
 
-$$\sum_{k=1}^{\infty} \rho_k = \frac{0.9}{1-0.9} = 9$$
+$$
+n_{\mathrm{eff}}
+\approx
+\frac{131{,}072}{19}
+\approx6{,}899.
+$$
 
-The variance inflation factor is:
+The exact number is not the point. The point is that positive temporal dependence can reduce information by an order of magnitude.
 
-$$1 + 2(9) = 19$$
+### Correlation occurs at multiple levels
 
-So:
+- timesteps within an episode;
+- episodes sharing the same trained policy;
+- vector environments sharing a simulator implementation;
+- checkpoints from one training run;
+- tasks sharing a benchmark template;
+- reward-model labels from the same annotator or judge.
 
-$$n_{\text{eff}} \approx \frac{131{,}072}{19} \approx 6{,}899$$
+Shuffling a minibatch removes order but does not erase these dependencies.
 
-The batch looks like 131k samples, but statistically behaves more like 7k independent samples.
+### Sparse rewards and rare informative events
 
-This does not mean PPO is invalid. It means the learner should not treat every timestep as independent evidence.
+In a sparse-reward task, most transitions may contain no direct evidence about success. A few successful trajectories can dominate advantages and gradients.
 
-### PPO and Stale Batches
+Useful summaries include:
 
-On-policy methods ideally use data sampled from the current policy and then discard it. PPO bends this rule by doing several epochs over the same rollout batch.
+- success count per rollout batch;
+- fraction of gradient norm contributed by top-return trajectories;
+- return distribution rather than only mean;
+- state coverage before first success;
+- number of independent successful episodes.
 
-The probability ratio is:
+A batch with 100,000 transitions and two successes may have only two direct examples of the event that matters.
 
-$$r_t(\theta) = \frac{\pi_\theta(A_t \mid S_t)}{\pi_{\theta_{\text{old}}}(A_t \mid S_t)}$$
+### PPO batch reuse
 
-PPO uses this ratio to reuse data from $\pi_{\theta_{\text{old}}}$ while updating $\pi_\theta$.
+PPO collects data from $\pi_{\mathrm{old}}$ and reuses it for several epochs while updating $\pi_\theta$.
 
-More epochs per batch:
+The sampled ratio is
 
-- Improve data reuse
-- Reduce environment interaction cost
-- Increase overfitting to the batch
-- Increase policy staleness
-- Increase KL drift
-- Increase the chance that clipped samples dominate the objective
+$$
+r_t(\theta)
+=
+\frac{\pi_\theta(A_t\mid S_t)}
+{\pi_{\mathrm{old}}(A_t\mid S_t)}.
+$$
 
-There is no free lunch. PPO's multiple-epoch trick is a controlled violation of pure on-policy learning.
+At epoch zero, $r_t=1$. As optimization proceeds:
 
-### Common Pitfall: Counting Timesteps as Independent Samples
+- the policy moves away from the collector;
+- advantages become stale relative to the new policy;
+- the rollout state distribution remains fixed;
+- more samples enter the clipped region;
+- the critic may overfit the same returns.
 
-Bad reasoning:
+Data reuse improves sample efficiency but increases stale-batch risk.
 
-> I used 1 million timesteps, so my estimate is precise.
+### Ratio tails matter
 
-Better reasoning:
+The mean ratio can remain near one while a small number of samples have extreme ratios.
 
-> I used 1 million correlated timesteps, only $K$ independent training seeds, and only $M$ independent evaluation episodes.
+Track:
 
-For training stability, timesteps help. For statistical claims, independent seeds and independent episodes matter more.
+$$
+\operatorname{median}(r_t),
+\quad
+p_{95}(r_t),
+\quad
+p_{99}(r_t),
+\quad
+\max r_t.
+$$
 
-### Diagnostics
+Also inspect log ratios:
 
-| Diagnostic | What to check |
-|------------|---------------|
-| Autocorrelation of rewards/advantages | Are nearby timesteps nearly redundant? |
-| Batch-level gradient variance | Does the gradient direction change wildly across batches? |
-| Per-trajectory returns | Are a few episodes dominating the update? |
-| PPO clip fraction | Are many samples saturated by clipping? |
-| Approximate KL | Is the policy drifting over epochs? |
-| Ratio histogram | Are there heavy tails in $r_t(\theta)$? |
-| State visitation diversity | Are rollouts exploring genuinely different regions? |
+$$
+\Delta\ell_t
+=
+\log\pi_\theta(A_t\mid S_t)
+-
+\log\pi_{\mathrm{old}}(A_t\mid S_t).
+$$
 
-### Practical Fixes
+Log ratios are numerically easier to visualize across several orders of magnitude.
 
-- Use more independent environments, not just longer rollouts.
-- Shuffle minibatches, but do not pretend shuffling removes all correlation.
-- Reduce PPO epochs when KL or clip fraction grows too fast.
-- Stop PPO epochs early when KL exceeds a target.
-- Evaluate on independent episodes not used for training.
-- For recurrent policies, preserve sequence structure during training.
-- For sparse rewards, inspect per-episode outcomes, not just per-timestep losses.
+### Clip fraction
+
+Define
+
+$$
+\operatorname{clipfrac}
+=
+\frac1n
+\sum_t
+\mathbf1\{|r_t-1|>\epsilon\}.
+$$
+
+A high clip fraction means many sampled terms have saturated the surrogate. It does not by itself indicate failure; it indicates that the current batch is no longer providing an ordinary local linear update.
+
+### Approximate KL by epoch
+
+For actions sampled from the old policy,
+
+$$
+\widehat D_{\mathrm{KL}}
+=
+\frac1n
+\sum_t
+\left[
+\log\pi_{\mathrm{old}}(A_t\mid S_t)
+-
+\log\pi_\theta(A_t\mid S_t)
+\right]
+$$
+
+is a sample estimate of old-to-new KL on sampled states and actions. Alternative approximations exist and can differ at finite sample.
+
+Plot KL after each epoch over the same rollout. A sharp within-batch rise is evidence that data reuse is outrunning the local approximation.
+
+### Independent actors versus longer rollouts
+
+With the same transition budget, more independently reset actors often provide more state diversity than one long trajectory.
+
+This does not make the data iid. Shared simulator defects, narrow initial-state distributions, or identical curricula remain common sources of dependence.
+
+### Reporting level
+
+For scientific claims, aggregate at the level of:
+
+- independent training runs;
+- independent tasks;
+- independent evaluation episodes within each fixed policy.
+
+Do not use the number of training timesteps as the denominator of a confidence interval on algorithm performance.
 
 ---
 
 ## 32. Bootstrapping Bias and the Critic
 
-### Plain English
+### Intuition first: the target contains a prediction
 
-Bootstrapping means using a learned estimate as part of a target.
+TD learning replaces a complete sampled return with
 
-That is the central trick behind TD learning and actor-critic methods. It reduces variance because the agent does not have to wait for a full return. But it can introduce bias because the target contains the critic's own mistakes.
+$$
+Y_t
+=
+R_{t+1}
++
+\gamma\widehat V(S_{t+1}).
+$$
 
-The critic is supposed to stabilize the actor. A biased critic can confidently push the actor in the wrong direction.
+This lowers variance and enables online learning. It also lets critic error enter the target.
 
-### TD Targets
+### Exact critic case
 
-The one-step TD target is:
+If $\widehat V=v_\pi$, then
 
-$$Y_t = R_{t+1} + \gamma \hat{V}(S_{t+1})$$
+$$
+\delta_t
+=
+R_{t+1}
++
+\gamma v_\pi(S_{t+1})
+-
+v_\pi(S_t)
+$$
 
-The TD error is:
+satisfies
 
-$$\delta_t = R_{t+1} + \gamma \hat{V}(S_{t+1}) - \hat{V}(S_t)$$
+$$
+\mathbb E[\delta_t\mid S_t=s,A_t=a]
+=
+A_\pi(s,a).
+$$
 
-If $\hat{V} = v_\pi$, then:
+### Error decomposition for an approximate critic
 
-$$\mathbb{E}[\delta_t \mid S_t=s, A_t=a] = A_\pi(s,a)$$
+Let
 
-That is why actor-critic can use $\delta_t$ as an advantage estimate.
+$$
+e(s)=\widehat V(s)-v_\pi(s).
+$$
 
-But if $\hat{V}$ is wrong, then $\delta_t$ is not an unbiased advantage estimate. The actor may increase the probability of actions that only look good under the critic's mistaken values.
+The approximate TD residual is
 
-### n-Step Targets
+$$
+\widehat\delta_t
+=
+R_{t+1}
++
+\gamma\widehat V(S_{t+1})
+-
+\widehat V(S_t).
+$$
 
-The n-step target is:
+Substitute $\widehat V=v_\pi+e$:
 
-$$G_t^{(n)} = \sum_{k=0}^{n-1}\gamma^k R_{t+k+1} + \gamma^n \hat{V}(S_{t+n})$$
+$$
+\widehat\delta_t
+=
+\delta_t^{\mathrm{true}}
++
+\gamma e(S_{t+1})-e(S_t).
+$$
 
-As $n$ increases:
+Taking conditional expectation,
 
-- Less of the target comes from the critic
-- More of the target comes from sampled rewards
-- Bias tends to decrease
-- Variance tends to increase
+$$
+\boxed{
+\mathbb E[\widehat\delta_t\mid s,a]
+=
+A_\pi(s,a)
++
+\gamma\mathbb E[e(S_{t+1})\mid s,a]
+-
+e(s).
+}
+$$
 
-This is the same bias-variance tradeoff as TD vs. Monte Carlo.
+This shows exactly how critic error biases the advantage estimate.
 
-### Baseline vs. Bootstrapped Target
+A state-only baseline error $-e(s)$ would vanish in an otherwise Monte Carlo policy gradient. The next-state term enters through the bootstrap and does not generally vanish.
 
-There is an important distinction:
+### $n$-step targets
 
-**State-only baseline with Monte Carlo return:**
+The $n$-step target is
 
-$$\hat{g} = \nabla_\theta \log \pi_\theta(A_t \mid S_t) \, (G_t - b(S_t))$$
+$$
+G_t^{(n)}
+=
+\sum_{k=0}^{n-1}\gamma^kR_{t+k+1}
++
+\gamma^n\widehat V(S_{t+n}).
+$$
 
-This remains unbiased for any state-only function $b(S_t)$, even if $b$ is a poor value estimate.
+Relative to a target bootstrapped from the true value, the critic-error contribution is
 
-**Bootstrapped advantage estimate:**
+$$
+\gamma^ne(S_{t+n}).
+$$
 
-$$\hat{A}_t = R_{t+1} + \gamma \hat{V}(S_{t+1}) - \hat{V}(S_t)$$
+Longer $n$ geometrically reduces the direct bootstrap coefficient but adds more sampled reward noise.
 
-This can be biased if $\hat{V}$ is wrong, because the critic is inside the target, not merely subtracted from an unbiased return.
+This is the bias-variance tradeoff behind TD, $n$-step methods, and GAE.
 
-### Numerical Sanity Check
+### Baseline versus bootstrap
 
-Suppose $\gamma=0.9$ and the true next-state value is:
+#### Unbiased return with baseline
 
-$$v_\pi(S_{t+1}) = 10$$
+$$
+\widehat g_t
+=
+\nabla\log\pi(A_t\mid S_t)
+\left(G_t-b(S_t)\right).
+$$
 
-but the critic predicts:
+Any state-only $b$ preserves the expected gradient.
 
-$$\hat{V}(S_{t+1}) = 5$$
+#### Bootstrapped advantage
 
-If the immediate reward is $0$, then the bootstrapped target is:
+$$
+\widehat g_t
+=
+\nabla\log\pi(A_t\mid S_t)
+\left[
+R_{t+1}
++
+\gamma\widehat V(S_{t+1})
+-
+\widehat V(S_t)
+\right].
+$$
 
-$$Y_t = 0 + 0.9(5) = 4.5$$
+The learned estimate appears inside the target and can bias the update.
 
-The target using the true value would be:
+### Low critic loss can coexist with bad values
 
-$$0 + 0.9(10) = 9$$
+A critic may fit its training targets while the targets themselves are biased or stale. Examples:
 
-The critic has cut the target in half. If this state-action pair is actually good, the actor may fail to reinforce it because the critic underestimates what happens next.
+- DQN target network overestimates;
+- truncated episodes are treated as terminal;
+- replay emphasizes narrow regions;
+- reward normalization is inconsistent;
+- bootstrapped targets drift together with predictions.
 
-### Failure Modes
+Training loss measures agreement with the supplied target, not agreement with true return.
 
-| Failure mode | Symptom |
-|--------------|---------|
-| Critic underestimates rare successes | Actor stops exploring successful paths |
-| Critic overestimates bad regions | Actor moves toward brittle behavior |
-| Value loss decreases on biased targets | Training looks healthy while return worsens |
-| Shared encoder overfits critic loss | Policy representation becomes worse |
-| Time-limit truncation handled as termination | Values near episode cutoff are biased downward |
+### Critic calibration diagnostics
 
-### Diagnostics
+For held-out rollout data, compare
 
-- Compare predicted values to empirical returns.
-- Track explained variance, but do not rely on it alone.
-- Plot value prediction error by timestep and by return bucket.
-- Check whether high-advantage samples are real successes or critic artifacts.
-- Separate true environment termination from time-limit truncation.
-- Watch whether policy entropy collapses after critic overconfidence.
+$$
+\widehat V(S_t)
+$$
+
+with empirical return
+
+$$
+G_t.
+$$
+
+Inspect:
+
+- scatter plot and calibration curve;
+- mean error by timestep;
+- error by return quantile;
+- error on successes versus failures;
+- explained variance;
+- prediction interval coverage for distributional critics;
+- disagreement across critic ensembles.
+
+A critic can have positive explained variance and still have a dangerous systematic bias on rare high-value states.
+
+### Max-selection bias
+
+Suppose
+
+$$
+\widehat Q(s,a)=Q(s,a)+\varepsilon_a
+$$
+
+with zero-mean noise. Then
+
+$$
+\mathbb E\left[
+\max_a\widehat Q(s,a)
+\right]
+\geq
+\max_aQ(s,a).
+$$
+
+The max selects both true value and positive noise.
+
+This affects:
+
+- Q-learning targets;
+- deterministic actors maximizing a critic;
+- best-of-$N$ selection under noisy reward models;
+- checkpoint selection.
+
+The same statistical pattern appears throughout RL: optimization selects estimator error.
+
+### Shared actor-critic representation
+
+A shared encoder receives gradients from policy and value losses. A critic with easier or larger gradients can dominate representation learning.
+
+Symptoms include:
+
+- critic loss improves while entropy or return collapses;
+- policy features become specialized to value prediction;
+- changing the value-loss coefficient changes policy behavior sharply.
+
+Separate encoders, gradient surgery, or phasic training can reduce interference, but each changes compute and representation sharing.
+
+### Terminal and truncation bias
+
+For true termination,
+
+$$
+Y_t=R_{t+1}.
+$$
+
+For a time-limit truncation in an otherwise continuing task,
+
+$$
+Y_t
+=
+R_{t+1}
++
+\gamma\widehat V(S_{t+1}).
+$$
+
+Masking both cases as terminal biases values near the rollout limit downward. This can alter policy incentives even when average critic loss appears normal.
 
 ---
 
-## 33. Off-Policy Evaluation and Importance Sampling Pathologies
+## 33. Off-Policy Evaluation and Importance-Sampling Pathologies
 
-### Plain English
+### Problem statement
 
-Off-policy evaluation asks:
+Off-policy evaluation estimates
 
-> How good is policy $\pi$ if my data came from another policy $b$?
+$$
+V^\pi
+=
+\mathbb E_{\tau\sim\pi}[G(\tau)]
+$$
 
-Importance sampling gives a mathematically correct answer when the target policy is supported by the behavior policy. But in RL, the ratios multiply over time, so the variance can explode.
+using trajectories generated by behavior policy $b$.
 
-### Trajectory Importance Sampling
+The central identifying assumption is support:
 
-For a trajectory $\tau = (S_0,A_0,R_1,\ldots,S_T)$, the trajectory ratio is:
+$$
+\pi(a\mid s)>0
+\implies
+b(a\mid s)>0
+$$
 
-$$\rho(\tau) = \prod_{t=0}^{T-1} \frac{\pi(A_t \mid S_t)}{b(A_t \mid S_t)}$$
+for all relevant state-action pairs.
 
-Then:
+If the behavior never takes an action the target policy uses, the data alone do not identify its consequence.
 
-$$\mathbb{E}_{\tau \sim \pi}[G(\tau)] = \mathbb{E}_{\tau \sim b}[\rho(\tau)G(\tau)]$$
+### Trajectory importance sampling
 
-This is unbiased if $b(a \mid s) > 0$ whenever $\pi(a \mid s) > 0$.
+The trajectory ratio is
 
-That support condition is not a technicality. It is the whole problem.
+$$
+\rho(\tau)
+=
+\prod_{t=0}^{T-1}
+\frac{\pi(A_t\mid S_t)}{b(A_t\mid S_t)}.
+$$
 
-### The Product Problem
+Then
 
-Even mild per-step mismatch becomes severe over a long horizon.
+$$
+\mathbb E_{\tau\sim\pi}[G(\tau)]
+=
+\mathbb E_{\tau\sim b}[\rho(\tau)G(\tau)]
+$$
 
-Suppose:
+under support and integrability conditions.
 
-$$\frac{\pi(A_t \mid S_t)}{b(A_t \mid S_t)} = 1.1$$
+### Product-of-ratios pathology
 
-for 100 steps. Then:
+Small mismatches compound. For a constant per-step ratio $c$,
 
-$$\rho(\tau) = 1.1^{100} \approx 13{,}781$$
+$$
+\rho=c^T.
+$$
 
-A tiny per-step mismatch became a huge trajectory weight.
+A distribution of products becomes highly skewed even when individual ratios are moderate. Most trajectories receive near-zero weight and a few dominate.
 
-Now suppose the ratio is $0.9$ for 100 steps:
+### Weight effective sample size
 
-$$0.9^{100} \approx 0.0000266$$
+For trajectory weights $\rho_i$,
 
-Most trajectories get nearly zero weight, while a few rare trajectories dominate the estimate.
+$$
+\boxed{
+\operatorname{ESS}
+=
+\frac{(\sum_i\rho_i)^2}{\sum_i\rho_i^2}.
+}
+$$
 
-### Effective Sample Size for Weights
+Example: one trajectory has weight $100$, the other $99$ trajectories have weight $0$. Then
 
-A useful diagnostic is:
+$$
+\operatorname{ESS}=1.
+$$
 
-$$ESS = \frac{\left(\sum_{i=1}^N \rho_i\right)^2}{\sum_{i=1}^N \rho_i^2}$$
+The dataset contains 100 trajectories but one effective weighted trajectory.
 
-If all weights are equal, $ESS=N$.
+### Ordinary and weighted IS
 
-If one trajectory has almost all the weight, $ESS \approx 1$.
+Ordinary IS:
 
-### Numerical Sanity Check
+$$
+\widehat V_{\mathrm{OIS}}
+=
+\frac1N\sum_i\rho_iG_i.
+$$
 
-Suppose an off-policy evaluator has 100 trajectories. The importance weights are:
+- unbiased under assumptions;
+- potentially enormous variance.
 
-- One trajectory has weight 100
-- The other 99 trajectories have weight 0
+Weighted IS:
 
-Then:
+$$
+\widehat V_{\mathrm{WIS}}
+=
+\frac{\sum_i\rho_iG_i}{\sum_i\rho_i}.
+$$
 
-$$ESS = \frac{(100)^2}{100^2} = 1$$
+- biased at finite $N$;
+- often lower variance;
+- undefined if all observed weights are zero.
 
-Even though the dataset has 100 trajectories, the weighted estimate behaves like it has one useful trajectory.
+### Unknown behavior policy
 
-### Ordinary vs. Weighted Importance Sampling
+Logged data may not include exact action probabilities. Estimating $b(a\mid s)$ introduces another model.
 
-Ordinary importance sampling:
+Errors are most damaging where $b$ is small because the ratio uses $1/b$.
 
-$$\hat{V}_{OIS} = \frac{1}{N}\sum_{i=1}^N \rho_i G_i$$
+For deterministic or nearly deterministic logging policies, reliable OPE of a substantially different target may be impossible.
 
-- Unbiased under support overlap
-- Can have enormous variance
+### Mixtures of behavior policies
 
-Weighted/self-normalized importance sampling:
+Replay or production logs may contain policies $b_1,\ldots,b_K$. The relevant behavior density for a sampled transition depends on its source policy and collection protocol.
 
-$$\hat{V}_{WIS} = \frac{\sum_{i=1}^N \rho_i G_i}{\sum_{i=1}^N \rho_i}$$
+Treating the mixture as one stationary policy without policy-version metadata can produce incorrect ratios.
 
-- Usually lower variance
-- Biased for finite $N$
-- Often more stable in practice
+### Ratio clipping changes the estimand
 
-### Support Mismatch
+Using
 
-If the behavior policy never tries an action:
+$$
+\bar\rho=\min(c,\rho)
+$$
 
-$$b(a \mid s) = 0$$
+reduces extreme influence. The resulting estimator is no longer ordinary IS for $V^\pi$.
 
-but the target policy would take it:
+Report:
 
-$$\pi(a \mid s) > 0$$
+- clipping threshold;
+- clipped fraction;
+- unclipped and clipped ESS;
+- sensitivity curve across thresholds;
+- direction of likely bias when known.
 
-then no amount of reweighting can evaluate that action from the data alone.
+### Horizon dependence
 
-This is why offline RL is hard. The dataset does not merely have noise. It may be missing the counterfactuals needed to know whether a policy is good.
+OPE becomes harder as horizon increases because:
 
-### Common Pitfalls
+- more ratios multiply;
+- support requirements apply to longer action sequences;
+- model errors propagate farther;
+- delayed rewards create rare high-impact trajectories.
 
-| Pitfall | Why it is dangerous |
-|---------|---------------------|
-| Reporting OPE without ESS | Estimate may be dominated by a few trajectories |
-| Ignoring support mismatch | Target policy may use actions absent from data |
-| Clipping ratios without acknowledging bias | Variance falls, but the estimand changes |
-| Evaluating deterministic target policies from narrow stochastic data | Ratios become brittle |
-| Using replay data from many old policies as if it had one behavior policy | Behavior distribution is misspecified |
+Per-decision IS, marginalized density ratios, doubly robust estimators, and fitted Q evaluation address parts of this problem but cannot recover missing support without assumptions.
 
-### Practical Fixes
+### OPE failure checklist
 
-- Track ESS and weight quantiles.
-- Use per-decision ratios when possible.
-- Clip or truncate ratios knowingly, and report the induced bias risk.
-- Prefer doubly robust methods when you have a reasonably calibrated model.
-- In offline RL, constrain the learned policy toward the dataset support.
-- When possible, collect new data instead of relying on fragile counterfactual estimates.
+Do not trust an OPE number without:
+
+- target and behavior policy definitions;
+- support diagnostics;
+- ratio quantiles;
+- ESS;
+- horizon;
+- clipping details;
+- uncertainty interval;
+- sensitivity to model class or clipping;
+- comparison across at least two estimator families when feasible.
 
 ---
 
 ## 34. Variance Reduction in Policy Gradients
 
-### Plain English
+### Source of variance
 
-Policy gradients are noisy because the update is based on sampled actions and sampled returns.
+The score-function term
 
-The score term:
+$$
+z_t
+=
+\nabla_\theta\log\pi_\theta(A_t\mid S_t)
+$$
 
-$$\nabla_\theta \log \pi_\theta(A_t \mid S_t)$$
+is multiplied by a random return or advantage:
 
-tells us how changing $\theta$ changes the probability of the sampled action.
+$$
+\widehat g_t=z_t\widehat A_t.
+$$
 
-The advantage term:
+Variance comes from both factors and their interaction.
 
-$$\hat{A}_t$$
+### State-only baseline theorem
 
-tells us whether that action was better or worse than expected.
+For any $b(S_t)$,
 
-Variance reduction is about keeping the useful sign and direction while removing noise that is unrelated to action quality.
+$$
+\mathbb E
+\left[
+ b(S_t)
+\nabla_\theta\log\pi_\theta(A_t\mid S_t)
+\right]=0.
+$$
 
-### The Score Function Estimator
+Thus subtracting a state-only baseline preserves the expected gradient.
 
-The basic estimator is:
+This is a clean theorem. It should not be conflated with every normalization or critic trick.
 
-$$\hat{g}_t = \nabla_\theta \log \pi_\theta(A_t \mid S_t) G_t$$
+### Optimal scalar baseline
 
-If $G_t$ contains a large state-dependent component shared by all actions, the gradient can have huge variance.
+Conditional on $S=s$, with score $z$, the scalar baseline minimizing
 
-### State-Only Baselines
+$$
+\mathbb E[\|z(G-b)\|^2\mid S=s]
+$$
 
-Subtracting any state-only baseline does not change the expected policy gradient:
+is
 
-$$\mathbb{E}_\pi[b(S_t)\nabla_\theta \log \pi_\theta(A_t \mid S_t)] = 0$$
+$$
+b^*(s)
+=
+\frac{\mathbb E[G\|z\|^2\mid S=s]}
+{\mathbb E[\|z\|^2\mid S=s]}.
+$$
 
-because:
+The value function is a practical approximation, not always the exact variance-minimizing baseline.
 
-$$\sum_a \pi_\theta(a \mid s)\nabla_\theta \log \pi_\theta(a \mid s) = \sum_a \nabla_\theta \pi_\theta(a \mid s) = \nabla_\theta 1 = 0$$
+### Advantage normalization
 
-So:
+A common batch transform is
 
-$$\nabla_\theta J(\theta) = \mathbb{E}_\pi[(G_t - b(S_t))\nabla_\theta \log \pi_\theta(A_t \mid S_t)]$$
+$$
+\widetilde A_t
+=
+\frac{\widehat A_t-\overline A}
+{s_A+\varepsilon}.
+$$
 
-In practice, $b(S_t) \approx \hat{V}(S_t)$, giving:
+It stabilizes scale but is not the same as subtracting a fixed state-only baseline.
 
-$$\hat{A}_t = G_t - \hat{V}(S_t)$$
+It changes the batch-relative learning signal:
 
-### Numerical Sanity Check: Why Baselines Help
+- samples below the batch mean become negative;
+- one outlier changes every normalized sample;
+- minibatch composition affects the gradient;
+- PPO clipping interacts with the rescaled magnitudes;
+- the absolute reward scale becomes hidden.
 
-Suppose there is one state and two actions.
+The transform is a useful empirical convention, not an unbiasedness theorem.
 
-- Action $a_1$ gives return 101
-- Action $a_2$ gives return 99
-- The policy chooses each with probability 0.5
+### A sign-change example
 
-The expected return is 100. The action difference is only 2, but raw returns are around 100.
+Suppose raw advantages are
 
-Using raw returns, the gradient samples are large because both actions get large positive weights.
+$$
+(1,2,100).
+$$
 
-Using baseline $b=100$:
+The mean is
 
-- $a_1$: advantage $101 - 100 = +1$
-- $a_2$: advantage $99 - 100 = -1$
+$$
+\overline A=34\tfrac13.
+$$
 
-The baseline removes the large common reward level and keeps the action-relevant difference.
+After centering, the first two advantages become negative even though both were positive relative to the critic.
 
-### Advantage Normalization
+This may improve ranking within a batch, but it changes the interpretation of the update.
 
-Many PPO implementations normalize advantages within a batch:
+### Reward normalization
 
-$$\tilde{A}_t = \frac{\hat{A}_t - \text{mean}(\hat{A})}{\text{std}(\hat{A}) + \epsilon}$$
+Normalizing rewards or returns changes relative strengths among:
 
-This often stabilizes optimization because it keeps gradient scale predictable.
+- policy loss;
+- value loss;
+- entropy bonus;
+- KL penalty;
+- gradient clipping;
+- optimizer moments.
 
-But it is not completely neutral:
+If reward normalization statistics are nonstationary, the effective objective changes over training.
 
-- It can change which samples are above or below the batch average.
-- It makes learning-rate sensitivity depend on batch composition.
-- It can interact with clipping, entropy bonus, and value loss coefficients.
-- It can hide the absolute scale of returns.
+### Outlier advantages
 
-### Reward Normalization
+Large advantages may represent:
 
-Reward normalization can help, especially across tasks with different reward scales. But changing reward scale changes the relative strength of:
+- rare genuine success;
+- reward bug;
+- critic underestimation;
+- terminal-mask error;
+- high importance ratio;
+- stochastic return outlier.
 
-- Policy gradient
-- Value loss
-- Entropy bonus
-- KL penalty
-- Gradient clipping
-- Adam's adaptive statistics
+Before clipping an outlier, inspect the trajectory. Before trusting it, verify the reward.
 
-If rewards are normalized, log exactly how and where the normalization is applied.
+### Minibatch variance
 
-### Common Variance Reduction Pitfalls
+Repeatedly optimizing the same rollout does not reduce uncertainty about its advantages. It reduces optimization error on one finite batch and can overfit its noise.
 
-| Pitfall | Better view |
-|---------|-------------|
-| "The critic is just a baseline." | True only when subtracting from an unbiased return; bootstrapped targets can bias the actor. |
-| "Advantage normalization is harmless." | Useful, but it changes batch-relative scale and signs. |
-| "More minibatch epochs always reduce noise." | They can overfit noise in the same rollout batch. |
-| "Large advantages are always important." | They may be rare successes, reward bugs, or critic errors. |
+To reduce estimator variance, collect more independent trajectories or improve control variates—not merely more epochs.
 
 ---
 
 ## 35. GAE: A Bias-Variance Knob, Not Magic
 
-### Plain English
-
-Generalized Advantage Estimation (GAE) is often treated as a default recipe:
-
-> Use $\lambda=0.95$.
-
-That default is often good, but it is not magic. GAE controls how much the actor trusts the critic versus sampled rewards.
-
 ### Definition
 
-The TD error is:
+With approximate value $\widehat V$,
 
-$$\delta_t = R_{t+1} + \gamma \hat{V}(S_{t+1}) - \hat{V}(S_t)$$
+$$
+\widehat\delta_t
+=
+R_{t+1}
++
+\gamma\widehat V(S_{t+1})
+-
+\widehat V(S_t).
+$$
 
-GAE forms a discounted sum of future TD errors:
+GAE is
 
-$$\hat{A}_t^{GAE(\gamma,\lambda)} = \sum_{l=0}^{T-t-1}(\gamma\lambda)^l \delta_{t+l}$$
+$$
+\boxed{
+\widehat A_t^{\gamma,\lambda}
+=
+\sum_{l=0}^{T-t-1}
+(\gamma\lambda)^l
+\widehat\delta_{t+l}.
+}
+$$
 
-The product $\gamma\lambda$ controls how far credit propagates.
+Its backward recursion is
 
-### Bias-Variance Tradeoff
+$$
+\widehat A_t
+=
+\widehat\delta_t
++
+\gamma\lambda(1-d_{t+1})\widehat A_{t+1}.
+$$
 
-| $\lambda$ | Behavior | Statistical effect |
-|-----------|----------|--------------------|
-| 0 | One-step TD error | Low variance, more critic bias |
-| Between 0 and 1 | Weighted TD errors | Smooth interpolation |
-| 1 | Monte Carlo-style advantage | Lower bootstrap bias, higher variance |
+### Effective horizon
 
-The effective GAE horizon is approximately:
+The geometric weight scale is
 
-$$H_{GAE} \approx \frac{1}{1-\gamma\lambda}$$
+$$
+H_{\mathrm{GAE}}
+\approx
+\frac1{1-\gamma\lambda}.
+$$
 
-### Numerical Examples
+| $\gamma$ | $\lambda$ | $\gamma\lambda$ | $H_{\mathrm{GAE}}$ |
+|---:|---:|---:|---:|
+| 0.99 | 0.80 | 0.792 | 4.8 |
+| 0.99 | 0.90 | 0.891 | 9.2 |
+| 0.99 | 0.95 | 0.9405 | 16.8 |
+| 0.99 | 0.99 | 0.9801 | 50.3 |
+| 0.995 | 0.97 | 0.96515 | 28.7 |
 
-| $\gamma$ | $\lambda$ | $\gamma\lambda$ | $H_{GAE}$ |
-|----------|-----------|-----------------|-----------|
-| 0.99 | 0.80 | 0.792 | 4.8 steps |
-| 0.99 | 0.90 | 0.891 | 9.2 steps |
-| 0.99 | 0.95 | 0.9405 | 16.8 steps |
-| 0.99 | 0.99 | 0.9801 | 50.3 steps |
-| 0.995 | 0.97 | 0.96515 | 28.7 steps |
+A familiar default can imply very different credit horizons when $\gamma$ changes.
 
-Small changes in $\lambda$ can materially change how far credit assignment reaches.
+### Critic-error propagation in GAE
 
-### When Lower Lambda Helps
+Let
 
-Lower $\lambda$ can help when:
+$$
+e_t=\widehat V(S_t)-v_\pi(S_t).
+$$
 
-- The critic is accurate locally
-- Rewards are dense
-- Long-horizon returns have high variance
-- The environment is noisy
-- PPO batches are small
+Each TD residual contains
 
-### When Higher Lambda Helps
+$$
+\gamma e_{t+1}-e_t.
+$$
 
-Higher $\lambda$ can help when:
+Therefore GAE error contains
 
-- Rewards are sparse or delayed
-- The critic is biased
-- Short-horizon TD errors miss the real consequence of an action
-- The task requires long-horizon credit assignment
+$$
+\sum_{l\geq0}
+(\gamma\lambda)^l
+\left(
+\gamma e_{t+l+1}-e_{t+l}
+\right).
+$$
 
-### Common GAE Pitfalls
+At $\lambda=1$ on a complete episode, much of this telescopes to a state-only baseline term plus terminal handling. At smaller $\lambda$, local critic errors remain more directly inside the advantage.
 
-| Pitfall | Consequence |
-|---------|-------------|
-| Treating $\lambda=0.95$ as universal | Wrong credit horizon for some tasks |
-| Ignoring time-limit truncation | Advantages near cutoff become biased |
-| Using stale value estimates after many PPO epochs | Advantage estimates stop matching current policy |
-| Normalizing advantages without inspecting raw values | Outliers and critic failures become harder to notice |
+This is why lower $\lambda$ depends more strongly on critic calibration.
 
-### Diagnostics
+### When lower $\lambda$ can help
 
-- Plot advantage mean, standard deviation, min, max, and percentiles.
-- Compare GAE advantages to Monte Carlo advantages on short episodes.
-- Check whether high advantages correspond to real high-return trajectories.
-- Tune $\lambda$ together with rollout length and discount factor.
-- Inspect value errors by timestep, especially near truncation.
+- dense rewards;
+- accurate critic;
+- high transition noise;
+- small rollout batches;
+- short causal consequences.
+
+### When higher $\lambda$ can help
+
+- sparse or delayed rewards;
+- biased critic;
+- long-horizon consequences;
+- complete episodes with manageable return variance.
+
+### Time-limit and rollout-cut bias
+
+If a rollout buffer ends before the environment episode, bootstrap from the final state. If the environment truly terminates, do not bootstrap.
+
+The GAE recursion must use separate masks for:
+
+- episode termination;
+- data-buffer boundary;
+- time-limit truncation.
+
+### Stale critic and stale advantages
+
+Advantages are computed using one critic and one collector policy. After many PPO epochs:
+
+- the actor has changed;
+- the critic may have changed;
+- state occupancy is still from the old policy;
+- the stored advantages are unchanged.
+
+The update becomes increasingly detached from the current policy's true advantage.
+
+### GAE diagnostics
+
+- raw advantage mean and quantiles;
+- Monte Carlo comparison on short episodes;
+- value error by timestep;
+- sensitivity to $\lambda$ and rollout length jointly;
+- fraction of variance attributable to between-trajectory differences;
+- performance near truncation boundaries.
 
 ---
 
 ## 36. Entropy, KL, and Support Mismatch
 
-### Plain English
+### Entropy as support preservation
 
-Entropy and KL are not decorative regularizers. They are statistical controls.
+For discrete actions,
 
-They help preserve overlap between the old policy, the new policy, and the data distribution. Without overlap, gradients and off-policy estimates become brittle.
+$$
+\mathcal H(\pi(\cdot\mid s))
+=
+-\sum_a\pi(a\mid s)\log\pi(a\mid s).
+$$
 
-### Entropy
+Higher entropy keeps more actions available for exploration and future correction. Low entropy makes the policy brittle and can remove practical support.
 
-Entropy measures how spread out a policy is:
+Too much entropy prevents exploitation. The desired schedule depends on task stage and action geometry.
 
-$$\mathcal{H}(\pi(\cdot \mid s)) = -\sum_a \pi(a \mid s)\log \pi(a \mid s)$$
+### KL as drift measurement
 
-High entropy means the policy keeps multiple actions alive. Low entropy means it is close to deterministic.
+Old-to-new KL is
 
-Entropy bonuses help because:
+$$
+D_{\mathrm{KL}}
+\left(
+\pi_{\mathrm{old}}\|\pi_{\mathrm{new}}
+\right)
+=
+\mathbb E_{a\sim\pi_{\mathrm{old}}}
+\left[
+\log\frac{\pi_{\mathrm{old}}(a\mid s)}
+{\pi_{\mathrm{new}}(a\mid s)}
+\right].
+$$
 
-- They encourage exploration.
-- They prevent premature collapse.
-- They preserve support for future learning.
+It measures change on actions weighted by the old policy. A sample estimate sees only sampled states and actions.
 
-But too much entropy can prevent exploitation. An agent that never commits to good actions may learn slowly or plateau.
+A small sampled average KL does not prove small drift at every state.
 
-### KL Divergence
+### Rare-action drift
 
-KL measures policy drift:
+Suppose
 
-$$D_{KL}(\pi_{\text{old}}(\cdot \mid s)\|\pi_\theta(\cdot \mid s)) = \sum_a \pi_{\text{old}}(a \mid s)\log \frac{\pi_{\text{old}}(a \mid s)}{\pi_\theta(a \mid s)}$$
+$$
+\pi_{\mathrm{old}}(a_r\mid s)=0.001
+$$
 
-TRPO constrains a KL estimate. PPO often monitors approximate KL and sometimes uses early stopping.
+and
 
-But the KL is usually estimated on sampled states. A small sampled KL does not prove the policy changed little everywhere.
+$$
+\pi_{\mathrm{new}}(a_r\mid s)=0.01.
+$$
 
-### PPO Clipping Is Not a Hard Safety Guarantee
+The rare action probability increased tenfold. A finite old-policy batch may contain no examples of $a_r$, so sampled ratios do not directly expose the change.
 
-PPO-Clip uses:
+Full-distribution KL or action-probability diagnostics can reveal it at sampled states, but unseen states remain unmeasured.
 
-$$L^{CLIP}(\theta) = \mathbb{E}_t\left[\min\left(r_t(\theta)\hat{A}_t,\text{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat{A}_t\right)\right]$$
+### Why PPO clipping is not a global constraint
 
-Clipping reduces the incentive to move sampled action probabilities too far.
+The clipped objective uses sampled terms
 
-It does not guarantee:
+$$
+\min
+\left(
+ r_t\widehat A_t,
+\operatorname{clip}(r_t,1-\epsilon,1+\epsilon)\widehat A_t
+\right).
+$$
 
-- Small KL everywhere
-- Safe updates on unsampled actions
-- No distribution shift
-- No critic bias
-- No reward hacking
+It does not constrain:
 
-### Rare Action Problem
+- ratios for unsampled actions;
+- probabilities at unseen states;
+- parameter changes that alter other logits;
+- accumulated drift over repeated epochs;
+- critic or reward error.
 
-Suppose under the old policy:
+Clipping creates a local plateau in the surrogate, not a projection onto a trust region.
 
-$$\pi_{\text{old}}(a_{\text{rare}}\mid s)=0.001$$
+### Continuous-action support
 
-and under the new policy:
+Suppose the replay data contain actions near $a=0$, but a deterministic actor proposes $a=0.8$. The critic may have little evidence there.
 
-$$\pi_{\text{new}}(a_{\text{rare}}\mid s)=0.010$$
+The actor solves approximately
 
-The rare action probability increased by 10x. But in a finite batch, that action may appear rarely or not at all. The sampled objective may not clearly reveal the change.
+$$
+\mu_\theta(s)
+\approx
+\arg\max_a\widehat Q(s,a),
+$$
 
-This is one reason to track full action-distribution statistics, not only sampled action ratios.
+so it searches for extrapolation error.
 
-### Support Mismatch in Continuous Actions
+Track:
 
-In continuous control, a Gaussian policy might reduce its standard deviation too quickly.
+- distance from policy actions to dataset actions;
+- critic value by data density;
+- action standard deviation;
+- critic disagreement;
+- behavior-policy likelihood of target actions.
 
-If old data mostly covers actions near $a=0.0$, but the new actor proposes $a=0.8$, then the critic may have little evidence about that region. The actor can exploit extrapolation error:
+### Entropy collapse as a feedback loop
 
-$$\mu_\theta(s) = \arg\max_a \hat{Q}(s,a)$$
+1. A few actions receive high estimated advantage.
+2. Their probabilities increase.
+3. Entropy falls.
+4. Future rollouts contain fewer alternatives.
+5. The critic receives narrower data.
+6. Recovery from an early mistake becomes harder.
 
-If $\hat{Q}$ is wrong outside the data support, the actor may chase hallucinated value.
-
-This is a core failure mode in DDPG, TD3, SAC, and offline actor-critic methods.
-
-### Diagnostics
-
-| Diagnostic | Why it matters |
-|------------|----------------|
-| Entropy over time | Detects premature collapse |
-| Approximate KL | Tracks policy drift |
-| Ratio percentiles | Reveals heavy tails hidden by mean ratio |
-| Clip fraction | Shows how much PPO objective is saturated |
-| Action standard deviation | Detects lost exploration in continuous control |
-| Dataset action coverage | Checks whether critic sees proposed actions |
-| Old-vs-new action distributions | Reveals unsampled policy drift |
+An entropy bonus, minimum action variance, or broader data collection can interrupt the loop, but may also slow convergence.
 
 ---
 
 ## 37. Nonstationarity and Distribution Shift
 
-### Plain English
+### Replay buffers are policy mixtures
 
-In RL, the data distribution moves while learning happens.
+A replay buffer contains data from policies $\pi_1,\ldots,\pi_K$:
 
-The current policy may be $\pi_k$, the replay buffer may contain data from $\pi_1,\ldots,\pi_k$, the critic may be trained on stale targets, and the environment itself may change through curriculum, opponents, or nonstationary users.
+$$
+\mu_\mathcal D(s,a)
+\approx
+\sum_{k=1}^K
+w_kd_{\pi_k}(s)\pi_k(a\mid s).
+$$
 
-### Replay Buffers
+The current actor may target $d_{\pi_K}$ while the critic fits the mixture.
 
-Experience replay helps by:
+Replay improves reuse and breaks short-range ordering. It creates age and support mismatch.
 
-- Reusing data
-- Breaking short-range temporal correlation
-- Smoothing the training distribution
+### Replay age
 
-But the replay buffer is a mixture of old policies:
+For each transition, record:
 
-$$\mu_{\mathcal{D}}(s,a) \approx \sum_{i=1}^k w_i d_{\pi_i}(s)\pi_i(a \mid s)$$
+- environment step when collected;
+- policy version;
+- priority updates;
+- whether reward or preprocessing changed.
 
-The critic trains on $\mu_{\mathcal{D}}$, while the actor may optimize for $d_{\pi_\theta}$.
+Plot performance or TD error by sample age. Very old samples can stabilize coverage or obstruct adaptation, depending on environment stationarity.
 
-That mismatch matters.
+### Prioritized replay changes the sampling distribution
 
-### Target Networks
+If transition $i$ is sampled with probability
 
-Target networks slow down nonstationarity by freezing part of the target:
+$$
+P(i)
+\propto
+(|\delta_i|+\varepsilon)^\alpha,
+$$
 
-$$Y_t = R_{t+1} + \gamma \max_{a'} Q_{\text{target}}(S_{t+1},a')$$
+then high-error samples appear more often. Importance weights attempt to correct this:
 
-This stabilizes learning, but it also makes targets stale. If updated too slowly, the critic learns from outdated estimates. If updated too quickly, the target becomes a moving object again.
+$$
+w_i
+=
+\left(
+\frac1{NP(i)}
+\right)^\beta.
+$$
 
-### Multi-Agent and Self-Play
+Incomplete correction, changing priorities, and correlated TD error make the practical estimator different from uniform replay.
 
-In multi-agent RL, each agent's environment includes the other agents. If the other agents learn, then the transition/reward distribution changes from the perspective of any one learner.
+### Target networks trade motion for staleness
 
-Independent learners may think they are solving an MDP, but they are actually solving a moving game.
+Hard update:
 
-### Practical Fixes
+$$
+\bar\theta\leftarrow\theta
+\quad\text{every }C\text{ steps}.
+$$
 
-- Use target networks or slow-moving critics.
-- Keep replay buffers large enough for diversity but not so large that old data dominates.
-- Track replay age and policy version.
-- In offline RL, constrain the learned policy toward dataset support.
-- In self-play, evaluate against fixed opponent snapshots, not only the latest opponent.
-- Use held-out environment variants when distribution shift matters.
+Soft update:
+
+$$
+\bar\theta
+\leftarrow
+\tau\theta+(1-\tau)\bar\theta.
+$$
+
+Small $\tau$ gives stable but stale targets. Large $\tau$ gives responsive but moving targets.
+
+### Nonstationary rewards and models
+
+In RLHF or learned-reward settings, the evaluator may be retrained. A stored scalar reward may no longer correspond to the current reward model.
+
+Options include:
+
+- store raw trajectories and rescore them;
+- version reward models;
+- avoid mixing incompatible reward scales;
+- log the exact evaluator used for each transition.
+
+### Multi-agent and self-play nonstationarity
+
+From agent $i$'s perspective, transition probabilities depend on opponents' current policies. Replay from old opponents can be misleading.
+
+Evaluate against fixed snapshots and a population, not only the latest opponent.
+
+### Curriculum and reset shift
+
+Changing task difficulty or reset distribution changes the training objective. Learning curves across curriculum phases are not samples from one stationary problem.
+
+Report phase boundaries and evaluate on a fixed reference distribution.
+
+### Production drift
+
+Users, tools, or environments can change after deployment. A policy trained on one distribution may induce new behavior that further changes inputs.
+
+Offline validation should include:
+
+- temporal holdouts;
+- environment variants;
+- adversarial stress tests;
+- shifted action costs;
+- tool-schema changes;
+- new user populations.
 
 ---
 
 ## 38. Seed Sensitivity and Evaluation Uncertainty
 
-### Plain English
+### Two levels of randomness
 
-An RL training run is one draw from a distribution over outcomes.
+Let trained policy from seed $k$ be $\pi_k$. Let evaluation episode $j$ produce return $Y_{k,j}$.
 
-Different seeds change:
+Variation decomposes into:
 
-- Initial network weights
-- Exploration trajectories
-- Environment randomness
-- Minibatch order
-- Parallel simulator scheduling
-- Stochastic policy samples
+- **within-policy evaluation noise:** episodes differ for the same $\pi_k$;
+- **between-seed training noise:** the learned policies differ.
 
-One good run proves the method can work once. It does not prove the method is reliable.
+A hierarchical variance decomposition is
 
-### Confidence Intervals Across Seeds
+$$
+\operatorname{Var}(Y)
+=
+\mathbb E_k
+\left[
+\operatorname{Var}(Y\mid\pi_k)
+\right]
++
+\operatorname{Var}_k
+\left(
+\mathbb E[Y\mid\pi_k]
+\right).
+$$
 
-Suppose we run $K$ independent training seeds and get final returns:
+Running more episodes reduces uncertainty about each fixed policy. It does not replace independent training seeds.
 
-$$R_1,\ldots,R_K$$
+### Mean across training seeds
 
-The sample mean is:
+For seed-level summaries $R_1,\ldots,R_K$,
 
-$$\bar{R} = \frac{1}{K}\sum_{i=1}^K R_i$$
+$$
+\bar R
+=
+\frac1K\sum_{k=1}^KR_k.
+$$
 
-A rough 95% confidence interval is:
+A classical interval is
 
-$$\bar{R} \pm t_{K-1,0.975}\frac{s}{\sqrt{K}}$$
+$$
+\bar R
+\pm
+t_{K-1,0.975}
+\frac{s_R}{\sqrt K}.
+$$
 
-where $s$ is the sample standard deviation across seeds. This interval treats independent seed outcomes as approximately normal. With very few or heavy-tailed runs, show the individual outcomes and use a design appropriate to the estimand rather than relying on the formula alone.
+With $K=3$ or $5$, individual outcomes should be shown because normal approximations and variance estimates are fragile.
 
-With small $K$, the interval can be very wide.
+### Evaluation success rates
 
-### Evaluation Episodes Are Also Random
+For fixed policy and $n$ independent episodes with success probability $p$,
 
-If an evaluation measures success/failure over $n$ episodes with success probability $p$, the standard error is:
+$$
+\operatorname{SE}(\widehat p)
+\approx
+\sqrt{\frac{p(1-p)}{n}}.
+$$
 
-$$SE = \sqrt{\frac{p(1-p)}{n}}$$
+If $p=0.8$ and $n=5$,
 
-If a plug-in estimate is $\hat p=0.8$ and $n=5$:
+$$
+\operatorname{SE}\approx0.179.
+$$
 
-$$SE = \sqrt{\frac{0.8(0.2)}{5}} \approx 0.179$$
+Five episodes provide a very imprecise success estimate. Use Wilson or exact binomial intervals at small $n$.
 
-Five evaluation episodes are not enough to precisely estimate an 80% success rate, and the normal approximation is itself poor at such small $n$. Use a Wilson or exact binomial interval for reporting.
+### Checkpoint-selection bias
 
-### Checkpoint Selection Bias
+Suppose checkpoint estimates are
 
-If you evaluate many checkpoints and report the best one, you are selecting partly on noise.
+$$
+\widehat V_i=V_i+\varepsilon_i.
+$$
 
-A rough extreme-value heuristic:
+Selecting
 
-$$\mathbb{E}[\max_i \epsilon_i] \approx \sigma \sqrt{2\log N}$$
+$$
+i^*=\arg\max_i\widehat V_i
+$$
 
-where $N$ is the number of noisy checkpoints considered and $\epsilon_i$ is evaluation noise.
+selects both true performance and positive evaluation noise.
 
-The more checkpoints you try, the more likely one looks good by chance.
+For independent Gaussian noise, a rough extreme-value heuristic is
 
-### Common Evaluation Pitfalls
+$$
+\mathbb E[\max_i\varepsilon_i]
+\approx
+\sigma\sqrt{2\log N}.
+$$
 
-| Pitfall | Better practice |
-|---------|-----------------|
-| One training seed | Report several seeds |
-| Reporting best checkpoint only | Report final and best, clearly labeled |
-| Few eval episodes | Increase eval episodes or show uncertainty |
-| Tuning on test environments | Keep held-out tasks or seeds |
-| Mean only | Report median, interquartile mean, and worst-case when relevant |
-| Smoothing curves without raw variability | Show seed bands or individual runs |
+More checkpoint comparisons increase optimism unless selection is separated from final testing.
 
-### Practical Reporting Checklist
+### Final, best, and average checkpoint are different estimands
 
-- Number of training seeds
-- Number of evaluation episodes per seed
-- Mean and uncertainty interval
-- Median or interquartile mean for heavy-tailed outcomes
-- Random baseline and known strong baseline
-- Hyperparameter selection protocol
-- Whether reported score is final, best, or averaged over checkpoints
+- **final:** performance after the fixed training budget;
+- **best validation-selected:** performance of a selection procedure;
+- **best test checkpoint:** biased if test data choose the checkpoint;
+- **average final window:** stability near the end;
+- **area under curve:** learning efficiency over the budget.
+
+Label the choice explicitly.
+
+### Multiple tasks
+
+Scores across tasks may have different scales and variance. A raw mean can be dominated by one task.
+
+Useful summaries include:
+
+- median;
+- interquartile mean;
+- normalized score;
+- optimality gap;
+- performance profile over thresholds;
+- stratified bootstrap across tasks and seeds.
+
+No single aggregate replaces per-task results.
+
+### Paired comparisons
+
+When methods are evaluated on the same tasks and scenarios, analyze
+
+$$
+D_i=R_i^{(A)}-R_i^{(B)}.
+$$
+
+Paired analysis removes shared task difficulty. The pairing should be planned and preserved in data collection.
+
+### Hyperparameter-selection uncertainty
+
+A reported method includes its tuning process. Trying more configurations increases the chance of selecting a lucky validation result.
+
+Budget-match:
+
+- number of trials;
+- training compute per trial;
+- validation episodes;
+- search space quality.
+
+An algorithm comparison that ignores tuning effort can misattribute search advantage to the algorithm.
 
 ---
 
-## 39. Reward Hacking, Goodhart Effects, and Policy Optimization Failures
+## 39. Reward Hacking, Goodhart Effects, and Policy-Optimization Failures
 
-### Plain English
+### Proxy model
 
-The agent optimizes the reward you gave it, not the goal you meant.
+Let intended utility be
 
-When the reward is a proxy for the true objective, optimization can amplify proxy errors. This is Goodhart's law in RL form:
+$$
+U(\tau)
+$$
 
-> When a measure becomes a target, it stops being a good measure.
+and optimized reward be
 
-### Proxy Reward Model
+$$
+R(\tau)=U(\tau)+\varepsilon(\tau).
+$$
 
-Let the true utility of a trajectory be $U(\tau)$, but the agent receives reward:
+The optimizer chooses high $R$, so it selects both high utility and positive proxy error.
 
-$$R(\tau) = U(\tau) + \epsilon(\tau)$$
+As the search space or optimization pressure grows, the maximum selected error tends to grow.
 
-where $\epsilon(\tau)$ is proxy error.
+### Reward hacking is not an optimizer malfunction
 
-The optimizer selects trajectories with high $R$, not necessarily high $U$.
+If a loophole raises the implemented reward, exploiting it is compatible with successful optimization.
 
-If the policy searches over many possible behaviors, it is likely to find trajectories where $\epsilon(\tau)$ is unusually positive.
+Examples:
 
-A rough heuristic:
+- circling near a goal to collect dense proximity reward;
+- delaying termination to accumulate per-step reward;
+- hard-coding visible unit tests;
+- generating verbose text favored by a reward model;
+- manipulating a sensor or reward channel;
+- exploiting a parser rather than solving the task.
 
-$$\mathbb{E}[\max_{i=1,\ldots,N}\epsilon_i] \approx \sigma \sqrt{2\log N}$$
+### Reward shaping corner case
 
-More optimization pressure can mean more reward-model error exploitation.
+Suppose
 
-### Reward Shaping Corner Case
+$$
+r_t=c-d(S_t,\text{goal})
+$$
 
-Dense shaping rewards often help exploration, but they can create loopholes.
+is positive near the goal and termination gives no sufficient bonus. The agent may hover near the goal instead of ending the episode.
 
-Example: suppose the designer gives a **positive proximity reward** each step,
+The problem is the cumulative incentive and terminal design, not distance shaping alone.
 
-$$R_t=c-\operatorname{distance}(S_t,\text{goal}),$$
+Potential-based shaping
 
-but forgets a sufficient terminal bonus or continuing-time cost. The agent may earn more discounted return by hovering near the goal than by terminating. The failure comes from the cumulative incentive and termination design, not from distance shaping in isolation.
+$$
+F(s,a,s')
+=
+\gamma\Phi(s')-\Phi(s)
+$$
 
-Potential-based shaping is safer:
+preserves optimal policies under its theorem assumptions. Arbitrary dense rewards do not.
 
-$$F(s,a,s') = \gamma \Phi(s') - \Phi(s)$$
+### Reward-model selection bias
 
-Under standard assumptions, this preserves the optimal policy while changing the learning signal.
+For $N$ generated candidates with reward-model errors $\varepsilon_i$, selecting the highest score tends to select a positive error:
 
-### PPO and Actor-Critic Failure Modes
+$$
+\mathbb E[\varepsilon_{i^*}]>0.
+$$
 
-| Failure mode | Statistical cause | Symptom | Diagnostic |
-|--------------|-------------------|---------|------------|
-| Clipping does not control KL | Clipping acts on sampled ratios, not all distribution changes | KL spike despite clipped objective | Approx KL, ratio p99 |
-| Too many epochs over one batch | Overfitting to noisy advantages | Reward improves then collapses | KL by epoch, clip fraction |
-| Advantage outliers dominate | Rare trajectories or critic errors | Large unstable updates | Advantage percentiles |
-| Entropy collapse | Policy becomes deterministic too early | Exploration disappears | Entropy/action std |
-| Critic overconfidence | Bootstrapped targets reinforce errors | Actor chases false value | Value vs. return plots |
-| Value clipping hides critic problems | Loss is clipped, not necessarily correct | Stable value loss, bad policy | Raw value error |
-| Off-policy actor update | Replay/support mismatch | Actor exploits Q extrapolation | Action coverage, Q by data density |
-| Reward hacking | Proxy optimized beyond validity | Reward rises, real task worsens | Human/held-out eval |
+Increasing best-of-$N$, search depth, or RL steps can worsen the gap between reward-model score and held-out quality.
 
-### Worked Mini-Case: PPO Collapse
+### A worked PPO-collapse case
 
-Suppose PPO is training a continuous-control policy.
+Suppose continuous-control PPO uses:
 
-Initial settings:
+- 8 environments;
+- 2048 rollout steps;
+- 20 epochs per batch;
+- high learning rate;
+- weak entropy regularization.
 
-- Rollout steps: 2048
-- Number of environments: 8
-- Epochs per batch: 20
-- Clip epsilon: 0.2
-- Learning rate: high
-- GAE lambda: 0.95
-- Entropy coefficient: low
+Observed sequence:
 
-Observed curve:
+1. return improves;
+2. KL rises sharply within batches;
+3. clip fraction becomes large;
+4. entropy collapses;
+5. critic predictions become optimistic;
+6. return crashes.
 
-- Updates 1-50: reward improves
-- Updates 51-60: KL spikes
-- Updates 61-70: entropy collapses
-- Updates 71+: reward crashes
+A statistical causal hypothesis is:
 
-Superficial diagnosis:
+1. a few favorable trajectories create large advantages;
+2. repeated epochs overfit those finite-sample advantages;
+3. the policy moves beyond the rollout distribution;
+4. clipping saturates many sampled terms but does not restore coverage;
+5. lower entropy narrows future data;
+6. the critic overfits the new narrow distribution;
+7. the feedback loop reinforces a brittle policy.
 
-> PPO is unstable.
+This hypothesis should be tested, not merely asserted.
 
-Statistical diagnosis:
+### Falsifying ablations
 
-1. A few lucky trajectories created large positive advantages.
-2. Twenty epochs repeatedly optimized the same lucky batch.
-3. The policy moved far from the data distribution.
-4. Many ratios clipped, so the objective stopped giving useful local information.
-5. Low entropy allowed the action distribution to collapse.
-6. Future rollouts stopped exploring alternatives.
-7. The critic overfit recent high-return trajectories and inflated advantages.
-8. A single evaluation seed briefly looked excellent, hiding fragility.
+- reduce epochs while matching total environment steps;
+- lower learning rate;
+- early-stop at target KL;
+- increase independent rollout sources;
+- use separate actor and critic encoders;
+- compare raw and normalized advantages;
+- increase entropy temporarily;
+- audit terminal masks;
+- evaluate more seeds.
 
-Candidate diagnostic ablations—not conclusions from the curve alone—include:
+A good diagnosis predicts what these ablations should change.
 
-- Reduce learning rate.
-- Reduce PPO epochs.
-- Increase rollout diversity.
-- Increase entropy coefficient or schedule it down slowly.
-- Normalize or clip advantages carefully.
-- Early-stop epochs when KL exceeds a target.
-- Improve critic regularization.
-- Evaluate across more seeds.
-- Inspect ratio histograms.
+### Held-out true-objective checks
 
-The point is not that any one hyperparameter was "wrong." The point is that PPO stability depends on several statistical safeguards working together.
+Maintain evaluations not directly optimized:
+
+- human review;
+- hidden tests;
+- alternate reward models;
+- environment variants;
+- safety checks;
+- adversarial prompts;
+- long-term outcomes.
+
+A held-out evaluator can also be Goodharted indirectly if repeatedly consulted during development. Rotate or preserve final blind tests.
 
 ---
 
 ## 40. Diagnostics Checklist
 
-### Training Distribution
+### Training distribution
 
-| Quantity | Why it matters |
-|----------|----------------|
-| State visitation | Detects exploration collapse |
-| Action distribution | Reveals support shrinkage |
-| Episode length | Shows termination changes |
-| Replay age | Measures staleness |
-| Environment seed diversity | Checks independence |
+| Quantity | Failure detected |
+|---|---|
+| state visitation | exploration collapse or narrow support |
+| action histogram or density | action-mode collapse |
+| episode length and terminal cause | termination hacks |
+| success count per batch | sparse-event dominance |
+| replay age and policy version | stale data |
+| reward-component distribution | proxy exploitation |
 
-### Policy Optimization
+### Policy update
 
-| Quantity | Why it matters |
-|----------|----------------|
-| Policy entropy | Detects premature determinism |
-| Approximate KL | Tracks update size |
-| Ratio mean/std/p95/p99 | Reveals heavy tails |
-| PPO clip fraction | Shows objective saturation |
-| Gradient norm | Detects unstable updates |
-| Advantage distribution | Finds outliers and scaling issues |
+| Quantity | Failure detected |
+|---|---|
+| raw advantage quantiles | outlier-driven gradient |
+| normalized advantage quantiles | batch-relative distortion |
+| ratio median, p95, p99 | heavy-tailed updates |
+| clip fraction | surrogate saturation |
+| KL by epoch | stale-batch drift |
+| entropy or action std | support collapse |
+| gradient norm | explosion or vanishing |
 
 ### Critic
 
-| Quantity | Why it matters |
-|----------|----------------|
-| Value loss | Basic fitting signal |
-| Explained variance | Rough calibration check |
-| Predicted value vs. empirical return | Detects over/underestimation |
-| TD error distribution | Finds biased bootstrapping |
-| Value by timestep | Catches truncation bugs |
+| Quantity | Failure detected |
+|---|---|
+| value versus empirical return | systematic bias |
+| error by timestep | truncation bug |
+| error by success/failure | rare-outcome underfit |
+| TD-error distribution | bad targets or outliers |
+| critic disagreement | model-specific uncertainty heuristic |
+| Q versus data density | extrapolation exploitation |
+
+### Off-policy evaluation
+
+| Quantity | Failure detected |
+|---|---|
+| behavior likelihood | support weakness |
+| ratio quantiles | mismatch |
+| trajectory and per-decision ESS | weight collapse |
+| clipping sensitivity | bias-variance fragility |
+| estimator disagreement | model or weight dependence |
 
 ### Evaluation
 
-| Quantity | Why it matters |
-|----------|----------------|
-| Multiple training seeds | Measures run-to-run variability |
-| Many eval episodes | Reduces evaluation noise |
-| Final and best checkpoint | Exposes selection effects |
-| Held-out tasks/seeds | Tests generalization |
-| Human or true-objective eval | Detects reward hacking |
+| Quantity | Failure detected |
+|---|---|
+| individual seed outcomes | run-to-run instability |
+| episodes per policy | within-policy noise |
+| final versus selected checkpoint | selection optimism |
+| validation versus test | tuning leakage |
+| per-task results | aggregate masking |
+| held-out objective | reward hacking |
 
 ---
 
 ## 41. Intuition Summary
 
-| Idea | One-liner |
-|------|-----------|
-| Finite samples | RL gradients are noisy estimates, not exact directions |
-| Correlation | A million timesteps may contain far less than a million independent facts |
-| Stale data | PPO and replay reuse data after the policy has moved |
-| Bootstrapping | Using guesses as labels reduces variance but can bias learning |
-| Baselines | State-only baselines reduce variance without changing the expected gradient |
-| GAE | $\lambda$ controls how much you trust the critic versus sampled rewards |
-| Importance sampling | Correct in theory, often dominated by rare huge weights |
-| Support mismatch | You cannot evaluate actions the data never tried without assumptions |
-| KL and entropy | Regularizers preserve overlap and prevent brittle policy jumps |
-| PPO clipping | A useful heuristic, not a hard safety guarantee |
-| Nonstationarity | The policy changes the data distribution it learns from |
-| Seed sensitivity | One run is one draw from a wide distribution |
-| Evaluation uncertainty | Report uncertainty over seeds and episodes, not just curves |
-| Reward hacking | The agent optimizes the reward you wrote, not the goal you imagined |
-| Diagnostics | Watch distributions, ratios, entropy, KL, critic calibration, and seeds |
+| Concept | Mental model |
+|---|---|
+| finite samples | every update is an estimate, not an oracle |
+| temporal correlation | many timesteps can repeat the same information |
+| stale batches | PPO keeps optimizing after the policy that generated the data has changed |
+| bootstrapping | guesses become labels |
+| baseline | removes state-level noise without changing an MC gradient |
+| GAE | chooses how much to trust critic predictions versus sampled rewards |
+| importance sampling | mathematically reweights overlap; cannot invent missing support |
+| ESS | counts how many weighted samples actually matter |
+| entropy | preserves alternatives for exploration and correction |
+| KL | measures drift in a specified direction on a specified distribution |
+| PPO clipping | limits local incentive on sampled actions, not global policy movement |
+| replay | trades temporal correlation for policy-age mismatch |
+| seed sensitivity | one run is one sample from a training-outcome distribution |
+| checkpoint selection | maximizing a noisy estimate selects noise |
+| reward hacking | optimization finds proxy loopholes |
 
-### Final Mental Model
+### Final mental model
 
-A policy optimization method is trying to answer:
+A policy optimizer asks:
 
-> Which small change to the policy will improve future return?
+> Which change to the current policy will improve future return?
 
-But it answers using:
+It answers using:
 
-- Finite samples
-- Correlated trajectories
-- Data from an older policy
-- Noisy advantages
-- A possibly biased critic
-- A possibly misspecified reward
-- Limited evaluation seeds
+- finite and correlated trajectories;
+- an older policy's state distribution;
+- noisy or biased advantages;
+- a learned critic;
+- possibly off-policy data;
+- possibly a learned reward;
+- limited evaluation.
 
-So the practical question is not:
+The practical standard is not perfect unbiasedness. It is whether bias, variance, dependence, support mismatch, and proxy error are controlled enough that the update and the scientific claim are trustworthy.
 
-> Is this algorithm unbiased in an ideal theorem?
+---
 
-The practical question is:
+## Knowledge check
 
-> Are the bias, variance, correlation, support mismatch, and evaluation uncertainty small enough that I can trust this update?
+1. Distinguish an estimand from an estimator using PPO evaluation as an example.
+2. Why does shuffling correlated rollout timesteps not make them independent?
+3. Derive the approximate effective sample size for $\rho_k=c^k$.
+4. Derive the critic-error term in a one-step TD advantage.
+5. Give an inaccurate state-only baseline that does not bias REINFORCE and an inaccurate critic that does bias actor-critic.
+6. Explain why a low TD loss can coexist with a poor policy.
+7. Construct an OPE dataset with nonzero raw trajectory count but ESS near one.
+8. Show how advantage centering can change the signs of positive raw advantages.
+9. Explain why PPO clipping does not constrain an unsampled rare action.
+10. Decompose total evaluation variance into within-policy and between-seed terms.
+11. Explain checkpoint-selection bias using the max-over-noise pattern.
+12. Design one falsifying ablation for the worked PPO-collapse hypothesis.
 
-Good RL engineering is mostly the art of making that answer "yes" often enough.
+## Exercises
 
-## Knowledge check and exercises
+### 1. Autocorrelation audit
 
-1. Explain why a million correlated timesteps do not constitute a million independent replications.
-2. Give an example where a baseline is inaccurate but does not bias REINFORCE, and another where a bootstrapped critic does bias the actor.
-3. Design a checkpoint-selection protocol that avoids reporting the luckiest noisy checkpoint.
-4. **Implementation:** reproduce the toy ESS calculation, then estimate autocorrelation and seed-level uncertainty from an earlier lab without bootstrapping raw timesteps.
+For an earlier RL run:
 
-**Primary readings:** Henderson et al. (2018), Colas et al. (2019), Agarwal et al. (2021), and Patterson et al. (2023). Full references appear in Part X.
+- estimate reward, TD-error, and advantage autocorrelation;
+- compute truncated ESS estimates;
+- compare one long rollout with several independently reset actors under the same transition count.
 
-*Next: Part X — Mitigating Statistical Problems in RL (variance control, critic-error control, off-policy evaluation, trust regions, and robust evaluation)*
+### 2. Critic-bias decomposition
+
+In a small MDP with exact $v_\pi$:
+
+1. add a controlled error function $e(s)$;
+2. compute the predicted TD-advantage bias analytically;
+3. verify it by simulation;
+4. repeat for several $n$-step horizons.
+
+### 3. Off-policy weight collapse
+
+Generate logged trajectories under behavior policy $b$ and evaluate progressively more different target policies. Plot:
+
+- return estimate;
+- confidence interval;
+- weight quantiles;
+- ESS;
+- clipping sensitivity.
+
+Identify the point at which the estimate becomes practically non-informative.
+
+### 4. Advantage-normalization experiment
+
+On a fixed rollout batch, compare PPO gradients using:
+
+- raw advantages;
+- mean-centered advantages;
+- standardized advantages;
+- clipped advantages.
+
+Measure gradient cosine similarity and per-trajectory contribution.
+
+### 5. Hierarchical evaluation simulation
+
+Simulate multiple training seeds and multiple evaluation episodes per seed. Show empirically that increasing episodes cannot eliminate between-seed variance. Compare naive pooled and hierarchical intervals.
+
+### 6. Checkpoint-selection experiment
+
+Generate noisy checkpoint estimates with known true values. Compare:
+
+- best test checkpoint;
+- validation-selected then test-evaluated checkpoint;
+- final checkpoint;
+- final-window average.
+
+Measure optimism as the number of candidate checkpoints grows.
+
+### 7. Reward-hacking sandbox
+
+Construct a shaping reward with a deliberate loophole. Train or search for a high-reward policy, document the exploit, then redesign the reward or evaluation so the exploit is detected without merely forbidding one observed trajectory.
+
+## Primary readings
+
+- Henderson et al. (2018), **Deep Reinforcement Learning that Matters**.
+- Colas et al. (2019), **How Many Random Seeds? Statistical Power Analysis in Deep Reinforcement Learning Experiments**.
+- Agarwal et al. (2021), **Deep Reinforcement Learning at the Edge of the Statistical Precipice**.
+- Patterson et al. (2023), **Empirical Design in Reinforcement Learning**.
+- Schulman et al. (2016), **Generalized Advantage Estimation**.
+- Schulman et al. (2017), **Proximal Policy Optimization Algorithms**.
+- Jiang and Li (2016), **Doubly Robust Off-Policy Value Evaluation**.
+- Gao et al. (2022), **Scaling Laws for Reward Model Overoptimization**.
+
+---
+
+*Next: Part X — Mitigating Statistical Problems in Reinforcement Learning.*

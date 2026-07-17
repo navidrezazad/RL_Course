@@ -1,163 +1,330 @@
-# Part I: Foundations
-
----
+# Part I — Foundations
 
 ## Learning objectives
 
 By the end of this chapter, you should be able to:
 
-- identify the agent, environment, state, action, reward, and horizon in a decision problem;
-- state the Markov property and explain why the chosen state representation matters;
-- derive the Bellman expectation and optimality equations;
-- solve a small finite MDP by algebra and by a linear system; and
-- distinguish mathematical results from modeling choices such as discounting and reward design.
+- identify the agent, environment, state, observation, action, reward, and horizon in a decision problem;
+- explain the Markov property as a requirement on the state representation rather than a magical property of the world;
+- define an MDP and the trajectory distribution induced by a policy;
+- derive the Bellman expectation and Bellman optimality equations;
+- solve a small policy-evaluation problem by algebra and by a linear system;
+- distinguish a mathematical theorem from a modeling choice such as reward design or discounting.
 
-**Prerequisites:** elementary probability, conditional expectation, and matrix-vector multiplication. The relevant material is reviewed in Part VII.
+### Standing assumptions
 
-## 1. Core Concepts & Problem Formulation
-
-### Plain English
-
-Reinforcement learning is about an **agent** learning to make decisions by interacting with an **environment**. Think of it like training a dog: the dog (agent) tries different behaviors (actions) in various situations (states), and you give treats or corrections (rewards). Over time, the dog figures out which behaviors lead to treats.
-
-The fundamental loop:
-1. The agent observes the current **state** of the world
-2. The agent picks an **action**
-3. The environment responds with a **reward** and a new **state**
-4. Repeat
-
-![The RL loop — agent and environment in continuous interaction](figures/agent_env_loop.png)
-
-This is different from supervised learning — nobody tells the agent the "correct" action. It has to discover good behavior through trial and error.
-
-### Key Ideas
-
-**Episodic vs. Continuing Tasks**
-- Episodic: the interaction has a natural end (a chess game ends, a robot reaches the goal). Each run is called an *episode*.
-- Continuing: the interaction goes on forever (a thermostat controlling temperature, a trading bot).
-
-![Episodic vs. continuing tasks](figures/episodic_continuing.png)
-
-**The Reward Hypothesis**
-> All goals can be described as the maximization of expected cumulative reward.
-
-This is a strong assumption. It says that whatever you want the agent to do, you can express it as a single scalar reward signal. Sometimes this is easy (game score), sometimes it's hard (drive safely *and* efficiently *and* comfortably).
-
-**Exploration vs. Exploitation**
-- Exploitation: do what you currently think is best
-- Exploration: try something new — it might be better
-
-A restaurant analogy: do you go to your favorite restaurant (exploit), or try the new place down the street (explore)? Too much exploitation and you'll never find better options. Too much exploration and you waste time on bad ones.
-
-![Multi-armed bandit: each arm has a noisy reward distribution. You can't tell which is best without sampling each one.](figures/bandit.png)
-
-### Examples
-
-| Domain | State | Action | Reward |
-|--------|-------|--------|--------|
-| Chess | Board position | Move a piece | +1 win, -1 loss, 0 otherwise |
-| Robot navigation | Position, velocity | Torques on motors | -1 per timestep (encourages speed) |
-| Ad placement | User profile, context | Which ad to show | +1 if clicked |
-| Thermostat | Current temp, outside temp | Heat/cool/off | -|temp - target|² |
+Unless a section says otherwise, assume a finite MDP, bounded rewards, and a discount factor $0 \leq \gamma < 1$. These assumptions make the main sums finite and the Bellman operators contractive. Episodic problems with $\gamma=1$ require a separate termination argument.
 
 ---
 
-## 2. Markov Decision Processes (MDPs)
+## 1. Core Concepts and Problem Formulation
 
-### Plain English
+### Intuition first: RL is learning under consequences
 
-An MDP is the mathematical framework that makes RL precise. It says: the future depends only on **where you are now**, not on how you got there. This is the **Markov property** — the present state contains all the information you need to make optimal decisions.
+Supervised learning asks a model to predict a target label. Reinforcement learning asks an agent to choose actions whose consequences may be delayed, stochastic, and partly caused by earlier decisions.
 
-Chess is almost a useful analogy, but it also shows why state design matters. A diagram of the pieces is not quite Markov: castling rights, en-passant availability, the half-move clock, and repetition history can affect legal moves or the outcome. Once those variables are included, the augmented chess state contains the information needed to predict what happens next.
+A chess move has no immediate label saying “correct.” Its quality depends on how the position develops. A robot may need to tolerate a temporary loss of balance to clear an obstacle. A recommendation system may trade an immediate click for long-term user satisfaction. This coupling across time is the defining difficulty.
 
-### Formal Definition
+```mermaid
+flowchart LR
+    S[State or observation $S_t$] --> A[Agent chooses $A_t$]
+    A --> E[Environment]
+    E --> R[Reward $R_{t+1}$]
+    E --> N[Next state $S_{t+1}$]
+    R --> S
+    N --> S
+```
 
-An MDP is a tuple $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$ where:
+At time $t$:
 
-- $\mathcal{S}$ — set of all possible states
-- $\mathcal{A}$ — set of all possible actions (can depend on state: $\mathcal{A}(s)$)
-- $P$ — state transition probability function
-- $R$ — reward function
-- $\gamma \in [0, 1]$ — discount factor
+1. the agent receives a state or observation;
+2. it samples an action from its policy;
+3. the environment produces a reward and next state;
+4. the interaction repeats.
 
-**Transition dynamics:**
+### Formal interaction protocol
 
-$$P(s', r \mid s, a) = \Pr\{S_{t+1} = s', R_{t+1} = r \mid S_t = s, A_t = a\}$$
+Let
 
-This fully characterizes the environment. From this joint distribution we can derive:
+- $S_t \in \mathcal{S}$ be the state;
+- $A_t \in \mathcal{A}(S_t)$ be the action;
+- $R_{t+1} \in \mathbb{R}$ be the reward observed after the action;
+- $\pi(a\mid s)$ be the policy.
 
-State transition probabilities:
-$$P(s' \mid s, a) = \sum_{r \in \mathcal{R}} P(s', r \mid s, a)$$
+A trajectory is
 
-Expected reward:
-$$r(s, a) = \mathbb{E}[R_{t+1} \mid S_t = s, A_t = a] = \sum_{r \in \mathcal{R}} r \sum_{s' \in \mathcal{S}} P(s', r \mid s, a)$$
+$$
+\tau = (S_0,A_0,R_1,S_1,A_1,R_2,\ldots).
+$$
 
-Expected reward given next state:
-$$r(s, a, s') = \mathbb{E}[R_{t+1} \mid S_t = s, A_t = a, S_{t+1} = s'] = \frac{\sum_{r \in \mathcal{R}} r \cdot P(s', r \mid s, a)}{P(s' \mid s, a)}$$
+The policy may be stochastic:
 
-**Derivation.** Start from the definition of conditional expectation:
+$$
+A_t \sim \pi(\cdot\mid S_t).
+$$
 
-$$\mathbb{E}[R_{t+1} \mid S_t=s, A_t=a, S_{t+1}=s'] = \sum_{r \in \mathcal{R}} r \cdot P(R_{t+1}=r \mid S_t=s, A_t=a, S_{t+1}=s')$$
+The environment then samples
 
-Apply Bayes' rule to the conditional probability inside the sum (joint = conditional × marginal, rearranged):
+$$
+(S_{t+1},R_{t+1}) \sim P(\cdot,\cdot\mid S_t,A_t).
+$$
 
-$$P(R_{t+1}=r \mid S_t=s, A_t=a, S_{t+1}=s') = \frac{P(R_{t+1}=r,\, S_{t+1}=s' \mid S_t=s, A_t=a)}{P(S_{t+1}=s' \mid S_t=s, A_t=a)} = \frac{P(s', r \mid s, a)}{P(s' \mid s, a)}$$
+The agent's objective is not to maximize each reward separately. It is to maximize a cumulative measure of future reward.
 
-The numerator is our environment dynamics $P(s', r \mid s, a)$. The denominator is its marginal over $r$ (we already wrote it above: $P(s' \mid s, a) = \sum_r P(s', r \mid s, a)$).
+### Episodic and continuing tasks
 
-Substitute back into the expectation:
+An **episodic** task has a terminal time $T$:
 
-$$\mathbb{E}[R_{t+1} \mid S_t=s, A_t=a, S_{t+1}=s'] = \sum_r r \cdot \frac{P(s', r \mid s, a)}{P(s' \mid s, a)} = \frac{1}{P(s' \mid s, a)} \sum_{r \in \mathcal{R}} r \cdot P(s', r \mid s, a)$$
+- a game ends;
+- a robot reaches a terminal condition;
+- a dialogue or generated response finishes.
 
-The factor $P(s' \mid s, a)$ pulls out of the sum because it does not depend on $r$.
+A **continuing** task has no natural terminal time:
 
-**Intuition.** The numerator $\sum_r r \cdot P(s', r \mid s, a)$ is reward weighted by how often it *co-occurs* with reaching $s'$ — a joint expectation. Dividing by $P(s' \mid s, a)$ normalizes by how often $s'$ is reached at all. This is Bayes' rule applied to expectations: joint ÷ marginal = conditional.
+- process control;
+- traffic routing;
+- a server allocation policy.
 
-**Numerical example.** Suppose from $(s, a)$:
-- with probability 0.3, reach $s'$ with reward 10
-- with probability 0.2, reach $s'$ with reward 0
-- with probability 0.5, reach $s''$ with reward 5
+The distinction changes the mathematical objective. For a finite episode, the return is a finite sum. For an infinite-horizon task, discounting or an average-reward formulation is usually needed.
 
-Then:
-- $P(s' \mid s, a) = 0.3 + 0.2 = 0.5$
-- $\sum_r r \cdot P(s', r \mid s, a) = 10(0.3) + 0(0.2) = 3$
-- $r(s, a, s') = 3 / 0.5 = 6$
+### Reward is the objective interface
 
-Sanity check: given we did reach $s'$, reward is 10 with probability $0.6$ and 0 with probability $0.4$, so expected reward $= 10(0.6) + 0(0.4) = 6$. ✓
+The reward is a scalar signal supplied by the environment or designer. It is not a moral judgment and it is not automatically the true goal.
 
-**Edge case.** The formula is undefined when $P(s' \mid s, a) = 0$ — but in that case the transition never happens, so $r(s, a, s')$ never enters any expectation we care about.
+A common formulation is the **reward hypothesis**:
 
-### The Markov Property (Rigorous)
+> A goal can be represented as maximizing expected cumulative reward.
 
-A state signal $S_t$ has the Markov property if and only if:
+This is a modeling hypothesis. It may be useful, but it can fail operationally when the scalar reward omits important dimensions or admits loopholes.
 
-$$\Pr\{S_{t+1}, R_{t+1} \mid S_t, A_t\} = \Pr\{S_{t+1}, R_{t+1} \mid S_0, A_0, S_1, A_1, \ldots, S_t, A_t\}$$
+For example, a navigation reward such as
 
-The future is conditionally independent of the past given the present.
+$$
+r_t = -\operatorname{distance}(S_t,\text{goal})
+$$
 
-### Discount Factor γ
+encourages proximity but does not, by itself, specify collision avoidance, energy use, smoothness, or whether the episode should terminate. Reward design is therefore part of the problem definition, not a cosmetic detail.
 
-Why discount? Two reasons:
-1. **Mathematical**: ensures infinite sums converge for continuing tasks
-2. **Modeling**: the designer may intentionally value near-term reward more than distant reward
+> [!IMPORTANT]
+> An RL algorithm optimizes the reward it receives. It does not infer the designer's unstated intent.
 
-Discounting is an objective choice, not a universal law that future rewards are intrinsically worth less. For bounded rewards and $gamma<1$, it also makes the continuing return finite and the Bellman operator contractive.
+### Exploration versus exploitation
 
-- $\gamma = 0$: completely myopic — only cares about immediate reward
-- $\gamma = 1$: treats all rewards equally; it is safe only under additional conditions, such as finite-horizon episodes or proper policies that reach a terminal state with finite expected return
-- $\gamma = 0.99$: a reward 100 steps away is worth $0.99^{100} \approx 0.366$ of an immediate reward
+The agent must choose between:
 
-![Discount factor decay: weight $\gamma^k$ placed on a reward $k$ steps into the future. Dashed lines mark the effective horizon $1/(1-\gamma)$.](figures/discount_curves.png)
+- **exploitation:** take the action currently believed to be best;
+- **exploration:** gather information that may reveal a better action.
 
-### Policy
+In a $K$-armed bandit, action $a$ has unknown mean reward $\mu_a$. If the agent always chooses the empirically best arm too early, it may permanently commit to a suboptimal arm. If it explores forever, it sacrifices reward unnecessarily.
 
-A **policy** $\pi$ maps states to action probabilities:
+Bandits isolate exploration because actions do not change a state. MDPs add state transitions, delayed effects, and long-horizon credit assignment.
 
-$$\pi(a \mid s) = \Pr\{A_t = a \mid S_t = s\}$$
+### Bandit, contextual bandit, and MDP
 
-A deterministic policy is a special case: $\pi(s) = a$ (one action per state with probability 1).
+| Problem | State evolves because of actions? | Delayed consequences? | Typical example |
+|---|---:|---:|---|
+| Multi-armed bandit | No | No | Repeatedly choose one advertisement |
+| Contextual bandit | Context changes externally | No | Choose an ad given the current user context |
+| MDP | Yes | Yes | Navigation, robotics, games |
 
-### Example: Gridworld MDP
+### Modeling examples
+
+| Domain | State | Action | Reward signal | Hidden modeling question |
+|---|---|---|---|---|
+| Chess | Full legal game state | Legal move | Terminal win/loss | How should draws and time be valued? |
+| Robot navigation | Pose, velocity, map estimate | Motor command | Progress and task completion | How are collisions and energy penalized? |
+| Recommender | User history and context | Item to display | Engagement or long-term utility proxy | Does the reward induce unhealthy behavior? |
+| Thermostat | Indoor/outdoor state | Heat, cool, off | Comfort minus energy cost | How are comfort and cost traded off? |
+
+### Conceptual checkpoint
+
+A complete RL problem statement should answer:
+
+1. What information is in the state?
+2. What actions are available?
+3. What stochastic mechanism produces the next state and reward?
+4. What cumulative objective is being optimized?
+5. Which parts of the goal are not represented by the reward?
+
+---
+
+## 2. Markov Decision Processes
+
+### Intuition first: the state is a sufficient summary
+
+The Markov property says that the present state contains all information from the past that is needed to predict the next reward and state, once the current action is known.
+
+This does **not** mean that the physical world has no memory. It means that our chosen state representation must summarize the relevant memory.
+
+A diagram of chess pieces is not fully Markov because castling rights, en-passant availability, the half-move clock, and repetition history can matter. An augmented chess state containing those variables can be Markov.
+
+### Formal definition
+
+A discounted Markov decision process can be written as
+
+$$
+\mathcal{M}
+=
+(\mathcal{S},\mathcal{A},P,r,\gamma,\rho_0),
+$$
+
+where:
+
+- $\mathcal{S}$ is the state space;
+- $\mathcal{A}(s)$ is the action set available in state $s$;
+- $P(s'\mid s,a)$ is the transition kernel;
+- $r(s,a)$ is the expected one-step reward;
+- $\gamma \in [0,1)$ is the discount factor;
+- $\rho_0$ is the initial-state distribution.
+
+A more primitive description uses the joint next-state/reward kernel
+
+$$
+P(s',r\mid s,a)
+=
+\Pr(S_{t+1}=s',R_{t+1}=r\mid S_t=s,A_t=a).
+$$
+
+From it,
+
+$$
+P(s'\mid s,a)
+=
+\sum_r P(s',r\mid s,a),
+$$
+
+and
+
+$$
+r(s,a)
+=
+\mathbb{E}[R_{t+1}\mid S_t=s,A_t=a]
+=
+\sum_{s',r} r\,P(s',r\mid s,a).
+$$
+
+When $P(s'\mid s,a)>0$, the conditional expected reward given the next state is
+
+$$
+r(s,a,s')
+=
+\mathbb{E}[R_{t+1}\mid S_t=s,A_t=a,S_{t+1}=s']
+=
+\frac{\sum_r r\,P(s',r\mid s,a)}{P(s'\mid s,a)}.
+$$
+
+The formula is undefined when the conditioning event has probability zero; that transition never contributes to an expectation.
+
+### The Markov property
+
+Let the complete interaction history before time $t$ be
+
+$$
+H_t=(S_0,A_0,R_1,\ldots,S_t).
+$$
+
+The state process is Markov if
+
+$$
+\Pr(S_{t+1},R_{t+1}\mid H_t,A_t)
+=
+\Pr(S_{t+1},R_{t+1}\mid S_t,A_t).
+$$
+
+Equivalently,
+
+$$
+(S_{t+1},R_{t+1})
+\perp
+H_{t-1}
+\mid
+(S_t,A_t).
+$$
+
+The equality is a statement about the representation $S_t$. A non-Markov observation can often be made Markov by including more history, a recurrent memory state, or a belief distribution.
+
+### Policies
+
+A stochastic policy is a conditional distribution
+
+$$
+\pi(a\mid s)=\Pr(A_t=a\mid S_t=s).
+$$
+
+A deterministic policy $\mu$ is a function
+
+$$
+A_t=\mu(S_t).
+$$
+
+A policy is **stationary** when the same mapping is used at every time step. Finite-horizon problems can require time-dependent policies $\pi_t(a\mid s)$; time can be included in the state to recover a stationary representation.
+
+### The trajectory distribution
+
+Under a fixed policy $\pi$, a finite trajectory of length $T$ has probability
+
+$$
+p_\pi(\tau)
+=
+\rho_0(s_0)
+\prod_{t=0}^{T-1}
+\pi(a_t\mid s_t)
+P(s_{t+1},r_{t+1}\mid s_t,a_t).
+$$
+
+This factorization is central. It shows exactly where policy parameters enter the data distribution and later enables policy-gradient derivations.
+
+### Discounting
+
+For bounded rewards and $\gamma<1$, the discounted infinite return is finite:
+
+$$
+\left|\sum_{k=0}^{\infty}\gamma^k R_{t+k+1}\right|
+\leq
+\frac{R_{\max}}{1-\gamma}.
+$$
+
+Discounting has two roles:
+
+1. **mathematical:** it ensures convergence of the return and contraction of Bellman operators;
+2. **modeling:** it defines how the objective values temporally distant rewards.
+
+A useful rough scale is the effective horizon
+
+$$
+H_{\mathrm{eff}}\approx\frac{1}{1-\gamma}.
+$$
+
+This is not a hard cutoff. It indicates where geometric weights become small.
+
+| $\gamma$ | $1/(1-\gamma)$ | Weight after 100 steps |
+|---:|---:|---:|
+| $0.90$ | $10$ | $0.90^{100}\approx2.7\times10^{-5}$ |
+| $0.99$ | $100$ | $0.99^{100}\approx0.366$ |
+| $0.999$ | $1000$ | $0.999^{100}\approx0.905$ |
+
+> [!NOTE]
+> $\gamma=1$ is perfectly coherent for finite-horizon tasks and for some proper episodic problems. What fails is the simple discounted contraction proof, not the entire theory of RL.
+
+### Partial observability
+
+In a partially observable MDP, the environment has a latent state $S_t$ but the agent receives an observation $O_t$:
+
+$$
+O_t\sim \Omega(\cdot\mid S_t).
+$$
+
+A single observation may not be Markov. The ideal sufficient statistic is the belief state
+
+$$
+b_t(s)=\Pr(S_t=s\mid O_{0:t},A_{0:t-1}).
+$$
+
+The belief state evolves Markovianly under Bayesian filtering, but it is generally continuous and difficult to compute exactly. Recurrent neural policies approximate history-dependent decision rules without explicitly constructing the exact belief.
+
+### Worked modeling example: stochastic gridworld
+
+Consider a grid with one goal, one trap, and one wall.
 
 ```text
 +---+---+---+---+
@@ -169,453 +336,497 @@ A deterministic policy is a special case: $\pi(s) = a$ (one action per state wit
 +---+---+---+---+
 ```
 
-- $\mathcal{S}$: all non-wall cells (11 states)
-- $\mathcal{A}$: {up, down, left, right}
-- $P$: deterministic (or stochastic — 80% intended direction, 10% each perpendicular)
-- $R$: +1 at goal, -1 at trap, -0.04 per step (encourages shorter paths)
-- $\gamma = 0.9$
+A reasonable MDP specification is:
 
-![Gridworld with optimal value function $v_*(s)$ (colors) and optimal policy $\pi_*(s)$ (arrows). The agent learns to reach +1 while avoiding −1.](figures/gridworld.png)
+- state: current non-wall cell;
+- actions: up, down, left, right;
+- transition: intended direction with probability $0.8$, perpendicular directions with probability $0.1$ each;
+- reward: $+1$ at the goal, $-1$ at the trap, and $-0.04$ otherwise;
+- terminal states: goal and trap;
+- discount: $\gamma=0.9$.
 
-### POMDPs (Brief Note)
-
-When the agent can't observe the full state, we have a **Partially Observable MDP**. Example: poker — you see your cards but not opponents'. The agent must maintain a *belief state* (probability distribution over possible true states). POMDPs are much harder to solve.
-
-![MDP vs. POMDP: in an MDP the agent sees the true state; in a POMDP it only sees a (possibly noisy) observation.](figures/mdp_vs_pomdp.png)
+The step cost is not a theorem. It is a design choice that encourages shorter paths. Changing it may change the optimal policy.
 
 ---
 
-## 3. Returns, Value Functions & Bellman Equations
+## 3. Returns, Value Functions, and Bellman Equations
 
-### Plain English
+### Intuition first: value compresses the future
 
-The **return** is the total reward the agent accumulates from a given point onward. The **value function** tells us: "how good is it to be in this state?" — meaning, what return can we expect from here if we follow a particular policy?
+A return is the realized cumulative reward along one trajectory. A value function is the expected return before the future randomness is known.
 
-The **Bellman equation** is the key insight that makes RL tractable. It says: the value of a state equals the immediate reward plus the discounted value of the next state. This recursive structure means we don't need to simulate all possible futures — we can bootstrap from neighboring values.
+The Bellman idea is to split the future into two pieces:
+
+1. the reward from the next transition;
+2. the remaining value after that transition.
+
+This one-step decomposition turns an exponentially branching future into a recursive equation.
 
 ### Return
 
-The return $G_t$ from timestep $t$:
+For an infinite-horizon discounted task,
 
-$$G_t = R_{t+1} + \gamma R_{t+2} + \gamma^2 R_{t+3} + \cdots = \sum_{k=0}^{\infty} \gamma^k R_{t+k+1}$$
+$$
+G_t
+=
+R_{t+1}+\gamma R_{t+2}+\gamma^2R_{t+3}+\cdots
+=
+\sum_{k=0}^{\infty}\gamma^k R_{t+k+1}.
+$$
 
-For episodic tasks (ending at step $T$):
+For an episode ending at time $T$,
 
-$$G_t = \sum_{k=0}^{T-t-1} \gamma^k R_{t+k+1}$$
+$$
+G_t
+=
+\sum_{k=0}^{T-t-1}\gamma^kR_{t+k+1}.
+$$
 
-Critical recursive property:
+The key recursion is
 
-$$G_t = R_{t+1} + \gamma G_{t+1}$$
+$$
+G_t=R_{t+1}+\gamma G_{t+1}.
+$$
 
-![A 5-step trajectory with rewards annotated. The return $G_0$ is the discounted sum — later rewards are weighted less.](figures/trajectory.png)
+### State and action values
 
-### State-Value Function
+The state-value function under policy $\pi$ is
 
-The value of state $s$ under policy $\pi$:
+$$
+v_\pi(s)
+=
+\mathbb{E}_\pi[G_t\mid S_t=s].
+$$
 
-$$v_\pi(s) = \mathbb{E}_\pi[G_t \mid S_t = s] = \mathbb{E}_\pi\left[\sum_{k=0}^{\infty} \gamma^k R_{t+k+1} \mid S_t = s\right]$$
+The action-value function is
 
-This is the expected return starting from $s$ and following $\pi$ thereafter.
+$$
+q_\pi(s,a)
+=
+\mathbb{E}_\pi[G_t\mid S_t=s,A_t=a].
+$$
 
-### Action-Value Function
+They are related by
 
-The value of taking action $a$ in state $s$ under policy $\pi$:
+$$
+v_\pi(s)
+=
+\sum_a \pi(a\mid s)q_\pi(s,a),
+$$
 
-$$q_\pi(s, a) = \mathbb{E}_\pi[G_t \mid S_t = s, A_t = a] = \mathbb{E}_\pi\left[\sum_{k=0}^{\infty} \gamma^k R_{t+k+1} \mid S_t = s, A_t = a\right]$$
+and
 
-Relationship between them:
+$$
+q_\pi(s,a)
+=
+r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_\pi(s').
+$$
 
-$$v_\pi(s) = \sum_{a \in \mathcal{A}} \pi(a \mid s) \, q_\pi(s, a)$$
+The first equation averages over the policy's next action. The second averages over the environment's next state.
 
-$$q_\pi(s, a) = r(s, a) + \gamma \sum_{s' \in \mathcal{S}} P(s' \mid s, a) \, v_\pi(s')$$
+### Bellman expectation equation
 
-### Bellman Expectation Equation
+Starting from the return recursion,
 
-Starting from $v_\pi(s) = \mathbb{E}_\pi[R_{t+1} + \gamma G_{t+1} \mid S_t = s]$, we expand:
+$$
+\begin{aligned}
+v_\pi(s)
+&=\mathbb{E}_\pi[G_t\mid S_t=s]\\
+&=\mathbb{E}_\pi[R_{t+1}+\gamma G_{t+1}\mid S_t=s].
+\end{aligned}
+$$
 
-$$\boxed{v_\pi(s) = \sum_{a} \pi(a \mid s) \left[ r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) \, v_\pi(s') \right]}$$
+Condition first on the action and then on the next state:
 
-For the action-value function:
+$$
+\begin{aligned}
+v_\pi(s)
+&=\sum_a\pi(a\mid s)
+\sum_{s',r}P(s',r\mid s,a)
+\left[r+\gamma\mathbb{E}_\pi[G_{t+1}\mid S_{t+1}=s']\right]\\
+&=\sum_a\pi(a\mid s)
+\left[r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_\pi(s')\right].
+\end{aligned}
+$$
 
-$$\boxed{q_\pi(s, a) = r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) \sum_{a'} \pi(a' \mid s') \, q_\pi(s', a')}$$
+Thus
 
-**Derivation of the state-value Bellman equation:**
+$$
+\boxed{
+v_\pi(s)
+=
+\sum_a\pi(a\mid s)
+\left[r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_\pi(s')\right]
+}
+$$
 
-$$v_\pi(s) = \mathbb{E}_\pi[G_t \mid S_t = s]$$
-$$= \mathbb{E}_\pi[R_{t+1} + \gamma G_{t+1} \mid S_t = s]$$
-$$= \sum_a \pi(a|s) \sum_{s'} \sum_r P(s',r|s,a)\left[r + \gamma \, \mathbb{E}_\pi[G_{t+1} \mid S_{t+1} = s']\right]$$
-$$= \sum_a \pi(a|s) \sum_{s'} \sum_r P(s',r|s,a)\left[r + \gamma \, v_\pi(s')\right]$$
-$$= \sum_a \pi(a|s) \left[r(s,a) + \gamma \sum_{s'} P(s'|s,a) \, v_\pi(s')\right]$$
+The action-value version is
 
-**Derivation of the action-value Bellman equation:**
+$$
+\boxed{
+q_\pi(s,a)
+=
+r(s,a)
++
+\gamma\sum_{s'}P(s'\mid s,a)
+\sum_{a'}\pi(a'\mid s')q_\pi(s',a')
+}
+$$
 
-Start from the definition and use the recursive return:
+### Why the Bellman equation is useful
 
-$$q_\pi(s,a) = \mathbb{E}_\pi[G_t \mid S_t=s, A_t=a]$$
-$$= \mathbb{E}_\pi[R_{t+1} + \gamma G_{t+1} \mid S_t=s, A_t=a]$$
+Without recursion, evaluating a policy appears to require enumerating every possible future trajectory. The Bellman equation replaces that tree with a system of coupled local consistency conditions.
 
-Once the first action $a$ is fixed, the environment chooses the next state and reward according to $P(s',r \mid s,a)$. After reaching $s'$, the policy resumes and chooses the next action $a'$ according to $\pi(a' \mid s')$:
+A value function is correct exactly when every state's estimate agrees with one expected one-step transition plus the next state's estimate.
 
-$$= \sum_{s'} \sum_r P(s',r \mid s,a)\left[r + \gamma \, \mathbb{E}_\pi[G_{t+1} \mid S_{t+1}=s']\right]$$
-$$= \sum_{s'} \sum_r P(s',r \mid s,a)\left[r + \gamma \, v_\pi(s')\right]$$
-$$= r(s,a) + \gamma \sum_{s'} P(s' \mid s,a) \, v_\pi(s')$$
+### Optimal values
 
-Now substitute the state-value/action-value relationship at the next state:
+Define
 
-$$v_\pi(s') = \sum_{a'} \pi(a' \mid s') \, q_\pi(s',a')$$
+$$
+v_*(s)=\sup_\pi v_\pi(s),
+$$
 
-So:
+and
 
-$$q_\pi(s,a) = r(s,a) + \gamma \sum_{s'} P(s' \mid s,a) \sum_{a'} \pi(a' \mid s') \, q_\pi(s',a')$$
+$$
+q_*(s,a)=\sup_\pi q_\pi(s,a).
+$$
 
-![Backup diagrams (Sutton & Barto style). Open circles = states, filled squares = actions. The tree expands one level down to show the recursion. Left: $v_\pi(s)$ averages over actions (π) then over next states (P). Right: $q_\pi(s,a)$ averages over next states, then over next actions.](figures/backup_diagrams.png)
+In a finite discounted MDP, the supremum is attained by at least one stationary deterministic policy.
 
-### Bellman Optimality Equation
+The Bellman optimality equations are
 
-The **optimal value function** is the best achievable value in each state:
+$$
+\boxed{
+v_*(s)
+=
+\max_a
+\left[r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)v_*(s')\right]
+}
+$$
 
-$$v_*(s) = \max_\pi \, v_\pi(s) = \max_a \, q_*(s, a)$$
+and
 
-$$q_*(s, a) = \max_\pi \, q_\pi(s, a)$$
+$$
+\boxed{
+q_*(s,a)
+=
+r(s,a)
++
+\gamma\sum_{s'}P(s'\mid s,a)\max_{a'}q_*(s',a')
+}
+$$
 
-The Bellman optimality equations:
+The conceptual difference is one operation:
 
-$$\boxed{v_*(s) = \max_a \left[ r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) \, v_*(s') \right]}$$
+- policy evaluation **averages** over actions according to $\pi$;
+- optimal control takes a **maximum** over actions.
 
-$$\boxed{q_*(s, a) = r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) \max_{a'} q_*(s', a')}$$
+### Recovering an optimal policy
 
-Note the key difference: the expectation equation averages over actions (weighted by π), while the optimality equation takes the **max** over actions.
+Any policy whose support is contained in the maximizing actions is optimal:
 
-![The one-word difference that defines optimality: the expectation equation averages over actions under π; the optimality equation takes the max.](figures/bellman_comparison.png)
+$$
+\operatorname{supp}\pi_*(\cdot\mid s)
+\subseteq
+\arg\max_a q_*(s,a).
+$$
 
-### Optimal Policy
+A deterministic optimal policy chooses one maximizing action, using any fixed tie-breaking rule.
 
-Once we have $v_*$ or $q_*$, the optimal policy is:
+### Worked example: two-state MDP
 
-Any policy supported on maximizing actions is optimal:
+Let $\mathcal{S}=\{s_1,s_2\}$, $\mathcal{A}=\{\text{left},\text{right}\}$, and $\gamma=0.9$.
 
-$$\operatorname{supp}\pi_*(\cdot\mid s) \subseteq \arg\max_a q_*(s,a).$$
-
-A deterministic optimal policy can choose one maximizing action using a fixed tie-breaking rule.
-
-Or equivalently using $v_*$:
-
-$$\pi_*(s) = \arg\max_a \left[ r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) \, v_*(s') \right]$$
-
-### Worked Example: Tiny MDP
-
-Consider 2 states {s₁, s₂}, 2 actions {left, right}, γ = 0.9:
-
+```text
+s1 --right,+5--> s2
+s1 --left,+1 ---> s1
+s2 --right,+2--> s1
+s2 --left,+3 ---> s2
 ```
-Transitions:
-  s₁, right → s₂  (reward = +5)
-  s₁, left  → s₁  (reward = +1)
-  s₂, right → s₁  (reward = +2)
-  s₂, left  → s₂  (reward = +3)
-```
 
-![Transition diagram for the 2-state MDP worked example.](figures/mdp_2state.png)
+Suppose the policy chooses right in both states. Then
 
-**Finding v* via Bellman optimality:**
+$$
+v(s_1)=5+0.9v(s_2),
+$$
 
-$$v_*(s_1) = \max\begin{cases} 1 + 0.9 \cdot v_*(s_1) & \text{(left)} \\ 5 + 0.9 \cdot v_*(s_2) & \text{(right)} \end{cases}$$
+$$
+v(s_2)=2+0.9v(s_1).
+$$
 
-$$v_*(s_2) = \max\begin{cases} 2 + 0.9 \cdot v_*(s_1) & \text{(right to s₁)} \\ 3 + 0.9 \cdot v_*(s_2) & \text{(left)} \end{cases}$$
+Substitute the second into the first:
 
-Try π* = {s₁→right, s₂→left}:
-- $v_*(s_2) = 3 + 0.9 \cdot v_*(s_2) \Rightarrow v_*(s_2) = 30$
-- $v_*(s_1) = 5 + 0.9 \cdot 30 = 32$
+$$
+\begin{aligned}
+v(s_1)
+&=5+0.9\left(2+0.9v(s_1)\right)\\
+&=6.8+0.81v(s_1).
+\end{aligned}
+$$
 
-Verify s₁→left isn't better: $1 + 0.9 \cdot 32 = 29.8 < 32$ ✓
-Verify s₂→right isn't better: $2 + 0.9 \cdot 32 = 30.8 > 30$ ✗
+Therefore
 
-So revise: π* = {s₁→right, s₂→right}:
-- $v_*(s_1) = 5 + 0.9 \cdot v_*(s_2)$
-- $v_*(s_2) = 2 + 0.9 \cdot v_*(s_1)$
+$$
+v(s_1)=\frac{6.8}{0.19}\approx35.79,
+$$
 
-Substituting: $v_*(s_1) = 5 + 0.9(2 + 0.9 \cdot v_*(s_1)) = 6.8 + 0.81 \cdot v_*(s_1)$
+and
 
-$$v_*(s_1) = \frac{6.8}{0.19} \approx 35.8$$
-$$v_*(s_2) = 2 + 0.9 \cdot 35.8 \approx 34.2$$
+$$
+v(s_2)=2+0.9v(s_1)\approx34.21.
+$$
 
-Verify all alternatives:
-- s₁→left: $1 + 0.9 \cdot 35.8 = 33.2 < 35.8$ ✓
-- s₂→left: $3 + 0.9 \cdot 34.2 = 33.8 < 34.2$ ✓
+Check the alternative actions:
 
-**Optimal policy: always go right.** Both states route through s₁→s₂→s₁ collecting rewards 5, 2, 5, 2, ... which beats staying in either state.
+$$
+1+0.9v(s_1)\approx33.21<35.79,
+$$
 
-### Intuition Summary
+$$
+3+0.9v(s_2)\approx33.79<34.21.
+$$
 
-| Concept | One-liner |
-|---------|-----------|
-| Return $G_t$ | Total (discounted) payoff from now on |
-| $v_\pi(s)$ | "How good is this state?" under policy π |
-| $q_\pi(s,a)$ | "How good is this action here?" under policy π |
-| Bellman expectation | Value = immediate reward + discounted future value (averaging over π) |
-| Bellman optimality | Value = best possible (immediate reward + discounted future value) |
+So choosing right in both states is optimal.
+
+> [!TIP]
+> Solving a candidate policy and then checking all one-step deviations is often the fastest way to solve a tiny deterministic MDP by hand.
 
 ---
 
 ## 3.5 Matrix Formulation
 
-### Plain English
+### Intuition first: policy evaluation is linear algebra
 
-When the state and action spaces are finite, everything we've written as sums can be written more compactly as linear algebra. This viewpoint is powerful for three reasons:
+For a fixed policy, the max operation disappears. The Bellman equations become a linear system with one unknown per state.
 
-1. **Direct policy evaluation** — solving for $v_\pi$ becomes a linear-system solve, with no Bellman iteration required
-2. **Structural clarity** — the whole MDP becomes a few vectors and matrices you can inspect directly
-3. **Bridge to theory** — contraction proofs and convergence results are cleanest in this form
+This viewpoint separates three objects:
 
-### Core Objects
+1. how the policy selects actions;
+2. how the environment transitions under those actions;
+3. how future values feed back through the transition matrix.
 
-Assume $|\mathcal{S}| = n$ states and $|\mathcal{A}| = m$ actions. The MDP is encoded in four objects:
+### Policy-induced transition matrix and reward vector
 
-| Symbol | Shape | Definition |
-|--------|-------|------------|
-| $\Pi$ | $n \times m$ | Policy: $\Pi[s, a] = \pi(a \mid s)$ |
-| $\mathcal{P}$ | $n \times m \times n$ | Transition tensor: $\mathcal{P}[s, a, s'] = P(s' \mid s, a)$ |
-| $\mathsf{R}$ | $n \times m$ | Expected reward: $\mathsf{R}[s, a] = r(s, a)$ |
-| $\mathbf{v}^\pi$ | $n$ | State values: $\mathbf{v}^\pi[s] = v_\pi(s)$ |
+Assume $n=|\mathcal{S}|$. Define
 
-Each row of $\Pi$ is a probability distribution over actions. Each "slice" $\mathcal{P}[:, a, :]$ is an $n \times n$ stochastic matrix describing transitions when action $a$ is taken everywhere.
+$$
+P^\pi_{ss'}
+=
+\sum_a\pi(a\mid s)P(s'\mid s,a),
+$$
 
-### Policy-Induced Transition Matrix
+and
 
-Marginalizing over actions under policy $\pi$ gives the **policy-induced transition matrix** $P^\pi \in \mathbb{R}^{n \times n}$:
+$$
+r^\pi_s
+=
+\sum_a\pi(a\mid s)r(s,a).
+$$
 
-$$P^\pi[s, s'] = \sum_a \pi(a \mid s) \, P(s' \mid s, a) = \sum_a \Pi[s, a] \, \mathcal{P}[s, a, s']$$
+Then $P^\pi\in\mathbb{R}^{n\times n}$ is row-stochastic and $\mathbf{r}^\pi\in\mathbb{R}^n$ is the expected one-step reward vector.
 
-$P^\pi$ is itself a stochastic matrix: $P^\pi \mathbf{1} = \mathbf{1}$ (rows sum to 1) and entries are non-negative. It describes the Markov chain over states induced by following $\pi$.
+The Bellman expectation equation becomes
 
-### Policy-Induced Reward Vector
+$$
+\boxed{
+\mathbf{v}^\pi
+=
+\mathbf{r}^\pi+\gamma P^\pi\mathbf{v}^\pi
+}
+$$
 
-Similarly, the expected reward in each state under $\pi$:
+or equivalently
 
-$$\mathbf{r}^\pi[s] = \sum_a \pi(a \mid s) \, r(s, a) = \sum_a \Pi[s, a] \, \mathsf{R}[s, a]$$
+$$
+\boxed{
+(I-\gamma P^\pi)\mathbf{v}^\pi
+=
+\mathbf{r}^\pi.
+}
+$$
 
-Or compactly: $\mathbf{r}^\pi = (\Pi \odot \mathsf{R})\mathbf{1}$ where $\odot$ is elementwise product.
+### Why the inverse exists for $\gamma<1$
 
-### Notation Note: Hadamard vs. Kronecker Products
+Because $P^\pi$ is row-stochastic,
 
-The reward-vector formula above uses the **Hadamard product**, written $\odot$, not the Kronecker product.
+$$
+\|P^\pi\|_\infty=1.
+$$
 
-The Hadamard product multiplies two same-shaped matrices entry by entry:
+Hence
+
+$$
+\|\gamma P^\pi\|_\infty=\gamma<1.
+$$
+
+The Neumann series converges:
+
+$$
+(I-\gamma P^\pi)^{-1}
+=
+\sum_{k=0}^{\infty}(\gamma P^\pi)^k.
+$$
+
+Therefore
+
+$$
+\mathbf{v}^\pi
+=
+(I-\gamma P^\pi)^{-1}\mathbf{r}^\pi.
+$$
+
+In numerical code, solve the linear system rather than explicitly constructing the inverse.
+
+### Interpretation of the Neumann series
+
+Expanding gives
+
+$$
+\mathbf{v}^\pi
+=
+\mathbf{r}^\pi
++
+\gamma P^\pi\mathbf{r}^\pi
++
+\gamma^2(P^\pi)^2\mathbf{r}^\pi
++
+\cdots.
+$$
+
+The term $(P^\pi)^k\mathbf{r}^\pi$ is the expected reward $k$ transitions into the future. The matrix series is therefore the same discounted sum encoded by the scalar return.
+
+### Matrix solution of the two-state example
+
+For the always-right policy,
+
+$$
+P^\pi
+=
+\begin{pmatrix}
+0&1\\
+1&0
+\end{pmatrix},
+\qquad
+\mathbf{r}^\pi
+=
+\begin{pmatrix}
+5\\
+2
+\end{pmatrix}.
+$$
+
+Then
+
+$$
+I-0.9P^\pi
+=
+\begin{pmatrix}
+1&-0.9\\
+-0.9&1
+\end{pmatrix}.
+$$
+
+Solving
 
 $$
 \begin{pmatrix}
-a & b \\
-c & d
+1&-0.9\\
+-0.9&1
 \end{pmatrix}
-\odot
 \begin{pmatrix}
-e & f \\
-g & h
+v(s_1)\\
+v(s_2)
 \end{pmatrix}
 =
 \begin{pmatrix}
-ae & bf \\
-cg & dh
+5\\
+2
 \end{pmatrix}
 $$
 
-So in
-
-$$\mathbf{r}^\pi = (\Pi \odot \mathsf{R})\mathbf{1}$$
-
-we first multiply each action probability by that action's reward, state by state:
+gives
 
 $$
-\Pi \odot \mathsf{R}
-=
+\mathbf{v}^\pi
+\approx
 \begin{pmatrix}
-\pi(a_1 \mid s_1)r(s_1,a_1) & \pi(a_2 \mid s_1)r(s_1,a_2) \\
-\pi(a_1 \mid s_2)r(s_2,a_1) & \pi(a_2 \mid s_2)r(s_2,a_2)
-\end{pmatrix}
+35.79\\
+34.21
+\end{pmatrix}.
 $$
 
-Then multiplying by $\mathbf{1}$ sums across each row, giving one expected reward per state:
+### Computational implications
 
-$$\mathbf{r}^\pi[s] = \sum_a \pi(a \mid s)r(s,a)$$
+| Method | Dense cost | Comment |
+|---|---:|---|
+| Direct linear solve | $O(n^3)$ | Accurate for moderate $n$; exploit sparsity when possible |
+| Iterative policy evaluation | Up to $O(n^2)$ per sweep | Often cheaper for sparse transitions |
+| Value iteration | Up to $O(n^2|\mathcal{A}|)$ per sweep | Nonlinear because of the max |
 
-The **Kronecker product**, written $\otimes$, is different. It expands one matrix into blocks by replacing each entry of the first matrix with that entry times the whole second matrix:
+The matrix formulation is exact but does not defeat the curse of dimensionality. Large or continuous state spaces motivate sampling and function approximation.
 
-$$
-\begin{pmatrix}
-a & b \\
-c & d
-\end{pmatrix}
-\otimes B
-=
-\begin{pmatrix}
-aB & bB \\
-cB & dB
-\end{pmatrix}
-$$
+---
 
-For example:
+## Common misconceptions
 
-$$
-\begin{pmatrix}
-1 & 2 \\
-3 & 4
-\end{pmatrix}
-\otimes
-\begin{pmatrix}
-10 & 20
-\end{pmatrix}
-=
-\begin{pmatrix}
-10 & 20 & 20 & 40 \\
-30 & 60 & 40 & 80
-\end{pmatrix}
-$$
+### “The state is whatever the sensor reports”
 
-Shape rule: if $A$ is $p \times q$ and $B$ is $r \times s$, then $A \otimes B$ is $(pr) \times (qs)$. It is mostly a bookkeeping tool for flattening paired indices, such as turning state-action pairs $(s,a)$ into one long vector index. In the main equations here, we only need the Hadamard product $\odot$.
+A sensor observation may omit information needed to predict the future. The state is a modeling object that should be sufficient for decision making.
 
-### Bellman Expectation in Matrix Form
+### “The reward is feedback about whether the last action was correct”
 
-The scalar Bellman expectation equation
+Reward can be delayed and can reflect the effect of many earlier actions. Credit assignment is precisely the problem of connecting cumulative outcomes back to decisions.
 
-$$v_\pi(s) = \sum_a \pi(a \mid s)\left[r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) v_\pi(s')\right]$$
+### “A large discount factor is always better”
 
-becomes, in matrix form:
+A larger $\gamma$ lengthens the effective horizon and can make estimation harder. It also changes the objective. It should be chosen to match the task, not treated as a universal default.
 
-$$\boxed{\mathbf{v}^\pi = \mathbf{r}^\pi + \gamma P^\pi \mathbf{v}^\pi}$$
+### “Bellman optimality is a linear equation”
 
-This is a **linear system** in $\mathbf{v}^\pi$ — one of the most important equations in RL.
+Policy evaluation is linear for a fixed policy. Bellman optimality includes a max and is nonlinear.
 
-### Closed-Form Solution (Direct Policy Evaluation)
+---
 
-Rearranging:
+## Chapter summary
 
-$$(I - \gamma P^\pi)\mathbf{v}^\pi = \mathbf{r}^\pi$$
-
-$$\boxed{(I - \gamma P^\pi)\mathbf{v}^\pi = \mathbf{r}^\pi}$$
-
-The inverse notation $\mathbf{v}^\pi=(I-\gamma P^\pi)^{-1}\mathbf r^\pi$ is useful for proofs. Numerically, one solves the linear system rather than explicitly forming the inverse.
-
-**Neumann series proof.** Let $A$ be any matrix with $\|A\| < 1$ for a submultiplicative matrix norm. Define the partial sums
-
-$$S_N = \sum_{k=0}^{N} A^k = I + A + A^2 + \cdots + A^N$$
-
-Then the finite geometric cancellation gives:
-
-$$(I - A)S_N = S_N(I - A) = I - A^{N+1}$$
-
-Because $\|A^{N+1}\| \leq \|A\|^{N+1} \to 0$, the partial sums converge to
-
-$$S = \sum_{k=0}^{\infty} A^k$$
-
-Taking the limit on both sides:
-
-$$(I - A)S = S(I - A) = I$$
-
-So $S$ is the inverse of $(I - A)$:
-
-$$(I - A)^{-1} = \sum_{k=0}^{\infty} A^k$$
-
-**Why the inverse always exists** (for $\gamma < 1$): since $P^\pi$ is row-stochastic, $\|P^\pi\|_\infty = 1$. Therefore $\|\gamma P^\pi\|_\infty = \gamma < 1$, so the Neumann series proof applies with $A = \gamma P^\pi$:
-
-$$(I - \gamma P^\pi)^{-1} = \sum_{k=0}^\infty (\gamma P^\pi)^k = I + \gamma P^\pi + \gamma^2 (P^\pi)^2 + \cdots$$
-
-### The Neumann Series Interpretation
-
-Multiplying the series by $\mathbf{r}^\pi$ term-by-term:
-
-$$\mathbf{v}^\pi = \mathbf{r}^\pi + \gamma P^\pi \mathbf{r}^\pi + \gamma^2 (P^\pi)^2 \mathbf{r}^\pi + \gamma^3 (P^\pi)^3 \mathbf{r}^\pi + \cdots$$
-
-Each term has a clean meaning:
-- $\mathbf{r}^\pi$ — expected reward **this step**
-- $P^\pi \mathbf{r}^\pi$ — expected reward **one step ahead** (distribution over next states times per-state reward)
-- $(P^\pi)^k \mathbf{r}^\pi$ — expected reward $k$ steps ahead
-
-So $\mathbf{v}^\pi$ is literally the discounted sum of expected future rewards — exactly matching $v_\pi(s) = \mathbb{E}_\pi[\sum_{k=0}^\infty \gamma^k R_{t+k+1} | S_t = s]$.
-
-### Computational Cost
-
-| Method | Cost | Notes |
-|--------|------|-------|
-| Dense direct solve | $O(n^3)$ | One solve; avoid forming the inverse explicitly |
-| Iterative evaluation | Up to $O(n^2)$ per dense sweep | Often much cheaper with sparse transitions |
-| Value iteration | Up to $O(n^2m)$ per dense sweep | Also solves for $v_*$ through a nonlinear max |
-
-For large state spaces, dense direct solves become impractical. Sparse iterative solvers can extend the range, but sufficiently large or continuous spaces ultimately motivate function approximation (Part III).
-
-### Action-Value Function in Matrix Form
-
-Denote by $\mathcal{P}_a \in \mathbb{R}^{n \times n}$ the $a$-th transition slice and by $\mathbf{r}_a \in \mathbb{R}^n$ the $a$-th reward column. Then the $a$-th column of $Q^\pi \in \mathbb{R}^{n \times m}$ is:
-
-$$\mathbf{q}^\pi_a = \mathbf{r}_a + \gamma \mathcal{P}_a \mathbf{v}^\pi$$
-
-The relationship between $Q^\pi$ and $\mathbf{v}^\pi$:
-
-$$\mathbf{v}^\pi = (\Pi \odot Q^\pi)\mathbf{1}$$
-
-### Bellman Optimality — Nonlinear
-
-The optimality equation involves a max over actions:
-
-$$v_*(s) = \max_a \left[r(s, a) + \gamma \sum_{s'} P(s' \mid s, a) v_*(s')\right]$$
-
-This **cannot** be reduced to a linear system — there is no $(I - \gamma P^*)^{-1}$ trick. But we can still write the Bellman optimality **operator** $T^* : \mathbb{R}^n \to \mathbb{R}^n$:
-
-$$(T^* \mathbf{v})[s] = \max_a \left[\mathsf{R}[s, a] + \gamma \sum_{s'} \mathcal{P}[s, a, s'] \, \mathbf{v}[s']\right]$$
-
-$T^*$ is a $\gamma$-contraction in the sup-norm, so the iteration $\mathbf{v}_{k+1} = T^* \mathbf{v}_k$ converges geometrically to $\mathbf{v}_*$. This is **value iteration** (Part II).
-
-### Worked Example in Matrix Form
-
-Recomputing the 2-state MDP result using matrices:
-
-**Reward matrix** (rows = states, cols = {left, right}):
-
-$$\mathsf{R} = \begin{pmatrix} 1 & 5 \\ 3 & 2 \end{pmatrix}$$
-
-**Transition slices** (deterministic):
-
-$$\mathcal{P}_{\text{left}} = \begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix}, \qquad \mathcal{P}_{\text{right}} = \begin{pmatrix} 0 & 1 \\ 1 & 0 \end{pmatrix}$$
-
-**For the optimal policy** $\pi_* = (\text{right}, \text{right})$:
-
-$$\Pi_* = \begin{pmatrix} 0 & 1 \\ 0 & 1 \end{pmatrix}, \quad P^{\pi_*} = \mathcal{P}_{\text{right}} = \begin{pmatrix} 0 & 1 \\ 1 & 0 \end{pmatrix}, \quad \mathbf{r}^{\pi_*} = \begin{pmatrix} 5 \\ 2 \end{pmatrix}$$
-
-Build $(I - \gamma P^{\pi_*})$ with $\gamma = 0.9$:
-
-$$I - 0.9 \, P^{\pi_*} = \begin{pmatrix} 1 & -0.9 \\ -0.9 & 1 \end{pmatrix}$$
-
-Determinant: $1 - 0.81 = 0.19$. Inverse:
-
-$$(I - 0.9 P^{\pi_*})^{-1} = \frac{1}{0.19}\begin{pmatrix} 1 & 0.9 \\ 0.9 & 1 \end{pmatrix}$$
-
-Solve:
-
-$$\mathbf{v}^{\pi_*} = \frac{1}{0.19}\begin{pmatrix} 1 & 0.9 \\ 0.9 & 1 \end{pmatrix}\begin{pmatrix} 5 \\ 2 \end{pmatrix} = \frac{1}{0.19}\begin{pmatrix} 6.8 \\ 6.5 \end{pmatrix} \approx \begin{pmatrix} 35.79 \\ 34.21 \end{pmatrix}$$
-
-Matches the algebraic derivation above. The matrix form replaces multi-step substitution with a single linear solve.
-
-### Sanity Check: Verifying via the Series
-
-Compute $\mathbf{v}^{\pi_*}$ by truncating the Neumann series at $k=30$:
-
-$$\mathbf{v}^{\pi_*} \approx \sum_{k=0}^{30} (0.9)^k (P^{\pi_*})^k \mathbf{r}^{\pi_*}$$
-
-Since $P^{\pi_*}$ is a swap ($(P^{\pi_*})^{2k} = I$, $(P^{\pi_*})^{2k+1} = P^{\pi_*}$), the sum splits into even and odd terms:
-
-$$\mathbf{v}^{\pi_*} = \left(\sum_{k=0}^\infty 0.81^k\right) \mathbf{r}^{\pi_*} + 0.9\left(\sum_{k=0}^\infty 0.81^k\right) P^{\pi_*} \mathbf{r}^{\pi_*} = \frac{1}{0.19}\left(\mathbf{r}^{\pi_*} + 0.9\, P^{\pi_*}\mathbf{r}^{\pi_*}\right)$$
-
-which reproduces the exact answer.
+| Concept | Mathematical object | Plain-language meaning |
+|---|---|---|
+| Policy | $\pi(a\mid s)$ | How the agent chooses actions |
+| Transition model | $P(s'\mid s,a)$ | How the environment responds |
+| Return | $G_t$ | Cumulative future reward on one trajectory |
+| State value | $v_\pi(s)$ | Expected return from a state |
+| Action value | $q_\pi(s,a)$ | Expected return after one chosen action |
+| Bellman expectation | $v_\pi=T^\pi v_\pi$ | A policy's values are one-step consistent |
+| Bellman optimality | $v_*=T^*v_*$ | Optimal values use the best one-step action |
+| Direct evaluation | $(I-\gamma P^\pi)v=r^\pi$ | Fixed-policy evaluation is a linear solve |
 
 ---
 
 ## Knowledge check and exercises
 
-1. Give an observation that is not Markov, then specify the additional history needed to make it Markov.
-2. Derive the Bellman expectation equation for $q_\pi$ from the recursive return.
-3. Recompute the two-state example for $\gamma=0.5$ and check whether the optimal policy changes.
-4. **Implementation:** construct $P^\pi$ and $\mathbf r^\pi$ for a three-state MDP, solve the linear system, and verify the result by iterative policy evaluation.
+### Conceptual
 
-**Primary readings:** Sutton and Barto, *Reinforcement Learning: An Introduction*, Chapters 1–3; Puterman, *Markov Decision Processes*, Chapters 1–2.
+1. Give an observation that is not Markov. State exactly what additional history would make it Markov.
+2. Explain why a reward function is part of the task specification rather than merely a training aid.
+3. Contrast a contextual bandit with an MDP using one concrete application.
+4. Explain why a time-dependent finite-horizon policy can be represented as a stationary policy by augmenting the state.
 
----
+### Derivations
 
-*Next: Part II — Tabular Methods (Dynamic Programming, Monte Carlo, TD Learning)*
+5. Derive the Bellman expectation equation for $q_\pi$ from the recursive return.
+6. Prove that $|v_\pi(s)|\leq R_{\max}/(1-\gamma)$ for bounded rewards.
+7. Starting from the Neumann series, show that $(I-\gamma P^\pi)^{-1}$ exists for $\gamma<1$.
+8. Recompute the two-state example for $\gamma=0.5$ and determine whether the optimal policy changes.
+
+### Implementation
+
+9. Construct a three-state MDP in NumPy. Build $P^\pi$ and $\mathbf r^\pi$, solve the linear system, and verify the result with iterative policy evaluation.
+10. Add a unit test that distinguishes true termination from time-limit truncation.
+11. Change the gridworld step reward and document exactly when the optimal route changes.
+
+### Primary readings
+
+- Richard Sutton and Andrew Barto, *Reinforcement Learning: An Introduction*, Chapters 1–3.
+- Martin Puterman, *Markov Decision Processes*, Chapters 1–2.
