@@ -1,763 +1,2290 @@
-# Part VIII: Reinforcement Learning in Large Language Models
+# Part VIII — Reinforcement Learning in Large Language Models
 
----
-
-## Learning objectives and evidence boundary
+## Learning objectives
 
 By the end of this chapter, you should be able to:
 
-- formulate sequence generation as token-level or turn-level decision making;
-- derive the KL-regularized optimal policy and the DPO loss under their assumptions;
-- explain PPO-, GRPO-, verifier-, process-reward-, and search-based training without treating their empirical tradeoffs as universal; and
-- identify reward, verifier, data, and evaluation failure modes in LLM post-training.
+- formulate token generation and multi-turn tool use as decision processes;
+- derive the Bradley-Terry reward-model loss;
+- derive the KL-regularized optimal policy and the DPO objective;
+- explain PPO-style RLHF and identify its estimator and systems components;
+- derive a group-relative policy-gradient estimator and explain GRPO's edge cases;
+- distinguish learned outcome rewards, deterministic verifiers, and process reward models;
+- explain rejection sampling, self-training, and search as policy-improvement operators;
+- diagnose reward hacking, verifier exploitation, length incentives, and judge shift;
+- compare online RL, offline preference optimization, and hybrid post-training.
 
-**Evidence snapshot:** foundational material is stable; method and benchmark claims are dated to **2026-07-12**. A company report establishes only what it publicly documents. An arXiv preprint is not treated as peer-reviewed evidence, and schematic figures are explicitly labeled.
+### Evidence boundary
 
-## Overview
-
-This chapter is a dated survey of RL and preference-based post-training for LLMs, from the classical RLHF pipeline to reasoning, verification, search, and tool-use methods. It explains public techniques; it does not infer the complete proprietary training pipeline of any deployed assistant.
+The mathematical constructions in this chapter are general. Named systems and empirical results are tied to the cited paper, model version, data, evaluator, and date. A public technical report establishes what its authors report; it does not reveal every component of a proprietary training pipeline. Benchmark numbers should never be compared without matching sampling budget, pass@$k$, tool access, token limits, and evaluation protocol.
 
 ---
 
 ## 20. The RLHF Pipeline
 
-### Plain English
+### Intuition first: comparisons are easier than complete reward specifications
 
-RLHF is one family of techniques for turning preference comparisons into a post-training signal. The core insight is that writing a complete reward for “helpful, harmless, and honest” is impractical, while people can often compare two concrete responses. Those comparisons remain noisy, incomplete measurements of human intent.
+For a game, a score may be available directly. For an assistant response, the desired behavior may include correctness, relevance, clarity, honesty, safety, style, and instruction following. Writing one complete program that evaluates all of these is usually impractical.
 
-Modern assistants also use supervised instruction tuning, data curation, safety training, tool scaffolding, and other methods. Public evidence does not support attributing their behavior to RLHF alone.
+Humans can often make a narrower judgment:
 
-### The Three-Stage Pipeline
+> Given these two responses to the same prompt, which is better?
 
-**Stage 1: Supervised Fine-Tuning (SFT)**
+RLHF converts many such comparisons into a learned reward signal and then optimizes a language-model policy against that signal.
 
-Fine-tune the pretrained LM on high-quality demonstrations:
+The signal remains a proxy. It reflects the prompts shown, the labeler population, the comparison interface, the response distribution, and the reward-model inductive bias.
 
-$$\mathcal{L}_{\text{SFT}} = -\mathbb{E}_{(x,y) \sim \mathcal{D}_{\text{demo}}} \left[ \sum_{t=1}^{T} \log \pi_{\text{SFT}}(y_t \mid x, y_{<t}) \right]$$
+### Language generation as a decision process
 
-This produces the reference policy $\pi_{\text{ref}}$ — our starting point for RL.
+For prompt $x$ and generated tokens $y=(y_1,\ldots,y_T)$, define
 
-**Stage 2: Reward Model Training**
+- state:
 
-Collect pairwise comparisons: given prompt $x$ and responses $(y_w, y_l)$ where $y_w$ is preferred by a human labeler. Train a reward model using the **Bradley-Terry** preference model:
+$$
+s_t=(x,y_{<t});
+$$
 
-$$P(y_w \succ y_l \mid x) = \sigma\left(r_\phi(x, y_w) - r_\phi(x, y_l)\right)$$
+- action:
 
-Loss:
+$$
+a_t=y_t\in\mathcal V;
+$$
 
-$$\boxed{\mathcal{L}_{\text{RM}}(\phi) = -\mathbb{E}_{(x, y_w, y_l)} \left[ \log \sigma\left(r_\phi(x, y_w) - r_\phi(x, y_l)\right) \right]}$$
+- transition:
 
-Architecture: same transformer backbone as the policy, with the final unembedding layer replaced by a scalar projection $r_\phi(x,y) = \mathbf{w}^\top h_L + b$ on the last token's hidden state.
+$$
+s_{t+1}=(x,y_{\leq t});
+$$
 
-**Stage 3: RL Fine-Tuning**
+- terminal event: end-of-sequence or maximum length;
+- task reward: often assigned to the complete response.
 
-Optimize the policy to maximize reward while staying close to the reference:
+The transition is deterministic once the token is selected. The uncertainty comes from the policy and, in multi-turn settings, from users, tools, or external environments.
 
-$$\boxed{\max_{\pi_\theta} \; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot|x)} \left[ r_\phi(x, y) - \beta \, D_{\text{KL}}\left(\pi_\theta(\cdot|x) \| \pi_{\text{ref}}(\cdot|x)\right) \right]}$$
+The sequence probability factorizes as
 
-The KL penalty limits drift from the reference policy and can slow exploitation of reward-model quirks. It does not prevent reward hacking or establish alignment with true human utility.
+$$
+\pi_\theta(y\mid x)
+=
+\prod_{t=1}^{T}
+\pi_\theta(y_t\mid x,y_{<t}).
+$$
 
-![The three-stage RLHF pipeline: SFT produces the reference policy $\pi_{\text{ref}}$, a reward model is trained from pairwise human preferences via Bradley-Terry, and PPO optimizes the policy against that reward with a KL penalty back to $\pi_{\text{ref}}$.](figures/08_rlhf_pipeline.png)
+Therefore
 
-### Token-Level MDP Formulation
+$$
+\log\pi_\theta(y\mid x)
+=
+\sum_{t=1}^{T}
+\log\pi_\theta(y_t\mid x,y_{<t}).
+$$
 
-Language generation is formulated as a finite-horizon MDP:
-- **State** $s_t = (x, y_1, \ldots, y_{t-1})$: prompt + tokens generated so far
-- **Action** $a_t = y_t \in \mathcal{V}$: next token (vocabulary size 32k–100k+)
-- **Transition**: deterministic (append chosen token)
-- **Reward**: sparse terminal reward from RM + per-token KL penalty
+### Contextual-bandit and token-MDP views
 
-Per-token reward signal:
+If a complete response is treated as one action, post-training resembles a contextual bandit:
 
-$$r_t = \begin{cases} -\beta \log \frac{\pi_\theta(y_t|s_t)}{\pi_{\text{ref}}(y_t|s_t)} & t < T \\ r_\phi(x, y) - \beta \log \frac{\pi_\theta(y_T|s_T)}{\pi_{\text{ref}}(y_T|s_T)} & t = T \end{cases}$$
+- context: prompt $x$;
+- action: response $y$;
+- reward: $r(x,y)$.
 
-![Token-level MDP for LLMs: each state is the prompt plus tokens generated so far, each action appends the next token (a deterministic transition), and the only task reward $r_\phi(x,y)$ arrives sparsely at the terminal token.](figures/08_token_mdp.png)
+If each token is an action, it is a finite-horizon MDP with sparse terminal task reward and dense regularization.
 
-### PPO for LLMs
+Both views are useful:
 
-The PPO clipped objective applied to LLM training:
+- the bandit view simplifies the KL-regularized optimum and DPO derivation;
+- the token-MDP view is needed for policy gradients, value heads, credit assignment, and per-token KL penalties.
 
-$$\mathcal{L}_{\text{PPO}}(\theta) = \mathbb{E}_t \left[ \min\left( \rho_t \hat{A}_t, \; \text{clip}(\rho_t, 1-\epsilon, 1+\epsilon) \hat{A}_t \right) \right]$$
+### Stage 1: supervised fine-tuning
 
-where $\rho_t = \frac{\pi_\theta(y_t|s_t)}{\pi_{\theta_{\text{old}}}(y_t|s_t)}$ and advantages are computed via GAE with $\gamma = 1$ (finite horizon).
+Given demonstration dataset $\mathcal D_{\mathrm{demo}}$, minimize
 
-**Key differences from standard RL PPO:**
+$$
+\boxed{
+\mathcal L_{\mathrm{SFT}}(\theta)
+=
+-\mathbb E_{(x,y)\sim\mathcal D_{\mathrm{demo}}}
+\left[
+\sum_{t=1}^{|y|}
+\log\pi_\theta(y_t\mid x,y_{<t})
+\right].
+}
+$$
 
-| Aspect | Standard PPO (games) | PPO for LLMs |
-|--------|---------------------|--------------|
-| Action space | Small discrete (18 Atari actions) | Huge discrete (32k–100k+ tokens) |
-| Episode length | Thousands of steps | Tens to hundreds of tokens |
-| Reward | Dense, per-step | Sparse terminal + KL shaping |
-| Discount | $\gamma < 1$ | $\gamma = 1$ (finite horizon) |
-| Architecture | Small CNN/MLP | Billion-parameter transformer |
-| Reference policy | N/A | Frozen $\pi_{\text{ref}}$ for KL |
-| Memory | Depends on actor/critic design | Often policy, reference, reward, and value components; sharing, offloading, and parameter-efficient training change the count |
+SFT teaches response format, task conventions, and high-quality modes present in the demonstrations.
 
-### Adaptive KL Controller
+It is imitation learning. Its limitations include:
 
-Rather than fixed $\beta$, adapt it to maintain a target KL budget $d_{\text{target}}$:
+- coverage restricted to demonstrated responses;
+- no direct preference among multiple plausible outputs unless represented in data frequency;
+- exposure to the model's own state distribution only through generated training data;
+- possible overfitting to stylistic artifacts of demonstrations.
 
-One simple positive controller updates in log space:
+The SFT model often becomes the reference policy $\pi_{\mathrm{ref}}$.
 
-$$\log\beta_{t+1}=\log\beta_t+\eta\,\operatorname{clip}\left(\frac{D_{KL}^{(t)}}{d_{target}}-1,-c,c\right).$$
+### Stage 2: preference data
 
-InstructGPT used $d_{\text{target}} \approx 6$ nats with a proportional controller.
+For prompt $x$, collect two responses $y_1,y_2$ and a preference label. Write
 
-### Reward Model Overoptimization (Goodhart's Law)
+$$
+y_w\succ y_l
+$$
 
-In a synthetic setup where a larger “gold” reward model stood in for human judgment, Gao et al. (2022) fit the empirical RL curve
+when $y_w$ is preferred.
 
-$$\boxed{R^*_{\text{gold}}(d) \approx \alpha \sqrt{d} - \beta \cdot d}$$
+Preference data can come from:
 
-where $d = D_{\text{KL}}(\pi \| \pi_{\text{ref}})$ is the optimization pressure.
+- human annotators;
+- domain experts;
+- deterministic task verifiers;
+- AI judges;
+- mixtures of these sources.
 
-- **Proxy reward** (RM score) keeps increasing: $\hat{R}(d) \approx \alpha_{\text{proxy}} \sqrt{d}$
-- **Gold reward** (true quality) rises then falls — the hallmark of overoptimization
+Each source measures something different. A unit-test result is not equivalent to a human preference, and an AI judge is not equivalent to ground truth.
 
-Optimal KL budget:
+### Bradley-Terry preference model
 
-$$d^* = \left(\frac{\alpha}{2\beta}\right)^2, \quad R^*_{\max} = \frac{\alpha^2}{4\beta}$$
+Assign scalar reward $r_\phi(x,y)$. Bradley-Terry assumes
 
-![Reward-model overoptimization (Gao et al.): as optimization pressure (KL distance $d$ from the reference) grows, the proxy RM score keeps rising while true gold quality follows $\alpha\sqrt{d}-\beta d$, peaking at $d^*$ then falling — Goodhart's law. Curves are illustrative/schematic.](figures/08_overoptimization.png)
+$$
+\boxed{
+P_\phi(y_w\succ y_l\mid x)
+=
+\sigma\left(
+ r_\phi(x,y_w)-r_\phi(x,y_l)
+\right),
+}
+$$
 
-**Scope and correction:** the functional form is an empirical fit, not a universal law. In that study, RL was *less* KL-efficient than Best-of-$N$: both optimization and overoptimization occurred at larger KL under RL. The proxy-versus-gold curves looked more similar when proxy score, rather than KL, measured optimization pressure.
+where
 
-### The Closed-Form Optimal Policy
+$$
+\sigma(z)=\frac1{1+e^{-z}}.
+$$
 
-The KL-constrained RLHF objective has an analytic solution:
+The negative log-likelihood is
 
-$$\pi^*(y|x) = \frac{1}{Z(x)} \pi_{\text{ref}}(y|x) \exp\left(\frac{r(x,y)}{\beta}\right)$$
+$$
+\boxed{
+\mathcal L_{\mathrm{RM}}(\phi)
+=
+-\mathbb E_{(x,y_w,y_l)}
+\log\sigma\left(
+ r_\phi(x,y_w)-r_\phi(x,y_l)
+\right).
+}
+$$
 
-This assumes a fixed reward, $\beta>0$, support contained in $\pi_{ref}$, and a finite normalizer $Z(x)$. It is a Boltzmann reweighting of the reference, not an unrestricted escape from its support. This closed form motivates DPO's reparameterization.
+### Reward identifiability
+
+For any prompt-dependent constant $c(x)$,
+
+$$
+r'(x,y)=r(x,y)+c(x)
+$$
+
+produces the same preference probabilities because the constant cancels:
+
+$$
+r'(x,y_w)-r'(x,y_l)
+=
+r(x,y_w)-r(x,y_l).
+$$
+
+Pairwise data identify relative reward within a prompt, not an absolute reward origin.
+
+A multiplicative scale is also entangled with assumed label noise or temperature. The reward scale matters later because it interacts with the KL coefficient.
+
+### Reward-model architecture
+
+A common architecture reuses a transformer and maps a final hidden representation to a scalar:
+
+$$
+r_\phi(x,y)=w^\top h_\phi(x,y)+b.
+$$
+
+Possible choices include:
+
+- score at the final token;
+- pooled token states;
+- separate heads for different criteria;
+- ensemble members;
+- uncertainty-aware or ordinal models.
+
+The architecture does not guarantee calibration outside the response distribution used for comparisons.
+
+### Reward-model validation
+
+Accuracy on random held-out preference pairs is not sufficient. Also test:
+
+- calibration by reward margin;
+- agreement across prompt domains;
+- sensitivity to response length and formatting;
+- adversarially generated high-score responses;
+- newer-policy responses;
+- disagreement across reward-model ensembles;
+- human review of policy-selected extremes.
+
+The policy will search the reward model more aggressively than ordinary held-out evaluation does.
+
+### Stage 3: KL-regularized policy optimization
+
+A common objective is
+
+$$
+\boxed{
+\max_{\pi}
+\mathbb E_{x\sim\mathcal D,\,y\sim\pi(\cdot\mid x)}
+\left[r_\phi(x,y)\right]
+-
+\beta
+\mathbb E_{x\sim\mathcal D}
+D_{\mathrm{KL}}
+\left(
+\pi(\cdot\mid x)
+\|\pi_{\mathrm{ref}}(\cdot\mid x)
+\right).
+}
+$$
+
+The reward encourages preferred outputs. The reverse KL anchors the new policy to the reference distribution.
+
+The coefficient $\beta$ sets the reward-drift tradeoff:
+
+- large $\beta$: conservative update;
+- small $\beta$: stronger optimization and greater reward-model exploitation risk.
+
+### Token-level KL decomposition
+
+Because sequence probabilities factorize,
+
+$$
+\begin{aligned}
+&D_{\mathrm{KL}}
+\left(
+\pi_\theta(\cdot\mid x)
+\|\pi_{\mathrm{ref}}(\cdot\mid x)
+\right)\\
+&=\mathbb E_{y\sim\pi_\theta}
+\left[
+\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}
+\right]\\
+&=\mathbb E_{y\sim\pi_\theta}
+\left[
+\sum_{t=1}^{|y|}
+\log
+\frac{\pi_\theta(y_t\mid x,y_{<t})}
+{\pi_{\mathrm{ref}}(y_t\mid x,y_{<t})}
+\right].
+\end{aligned}
+$$
+
+This yields a sampled per-token regularization reward
+
+$$
+r_t^{\mathrm{KL}}
+=
+-\beta
+\log
+\frac{\pi_\theta(y_t\mid s_t)}
+{\pi_{\mathrm{ref}}(y_t\mid s_t)}.
+$$
+
+If task reward arrives only at the final token,
+
+$$
+r_t
+=
+\begin{cases}
+r_t^{\mathrm{KL}}, & t<T,\\
+r_\phi(x,y)+r_T^{\mathrm{KL}}, & t=T.
+\end{cases}
+$$
+
+### Deriving the KL-regularized optimal policy
+
+Fix one prompt $x$ and abbreviate $\pi(y)=\pi(y\mid x)$. Solve
+
+$$
+\max_\pi
+\sum_y\pi(y)r(y)
+-
+\beta\sum_y\pi(y)
+\log\frac{\pi(y)}{\pi_{\mathrm{ref}}(y)}
+$$
+
+subject to
+
+$$
+\sum_y\pi(y)=1.
+$$
+
+The Lagrangian is
+
+$$
+\mathcal L(\pi,\lambda)
+=
+\sum_y\pi(y)r(y)
+-
+\beta\sum_y\pi(y)
+\log\frac{\pi(y)}{\pi_{\mathrm{ref}}(y)}
++
+\lambda\left(\sum_y\pi(y)-1\right).
+$$
+
+Differentiate with respect to $\pi(y)$:
+
+$$
+0
+=
+r(y)
+-
+\beta\left(
+\log\frac{\pi(y)}{\pi_{\mathrm{ref}}(y)}+1
+\right)
++
+\lambda.
+$$
+
+Therefore
+
+$$
+\log\frac{\pi(y)}{\pi_{\mathrm{ref}}(y)}
+=
+\frac{r(y)}{\beta}
++
+\frac{\lambda-\beta}{\beta}.
+$$
+
+Exponentiating and normalizing gives
+
+$$
+\boxed{
+\pi^*(y\mid x)
+=
+\frac1{Z(x)}
+\pi_{\mathrm{ref}}(y\mid x)
+\exp\left(\frac{r(x,y)}{\beta}\right),
+}
+$$
+
+where
+
+$$
+Z(x)
+=
+\sum_y
+\pi_{\mathrm{ref}}(y\mid x)
+\exp\left(\frac{r(x,y)}{\beta}\right).
+$$
+
+Assumptions include:
+
+- $\beta>0$;
+- finite normalizer;
+- the optimized policy is absolutely continuous with respect to the reference;
+- reward is fixed during the optimization.
+
+The solution reweights reference-supported responses. It is not an unrestricted escape from the reference support.
+
+### PPO-style RLHF
+
+PPO treats the sampled response as a token trajectory. A value head estimates expected remaining shaped return:
+
+$$
+V_\psi(s_t).
+$$
+
+Advantages can be estimated with GAE:
+
+$$
+\delta_t
+=
+r_t+\gamma V_\psi(s_{t+1})-V_\psi(s_t),
+$$
+
+$$
+\widehat A_t
+=
+\sum_{l\geq0}(\gamma\lambda)^l\delta_{t+l}.
+$$
+
+For finite response generation, $\gamma=1$ is common, with termination providing the horizon. The exact choice and masking should be reported.
+
+Let
+
+$$
+\rho_t(\theta)
+=
+\frac{\pi_\theta(y_t\mid s_t)}
+{\pi_{\theta_{\mathrm{old}}}(y_t\mid s_t)}.
+$$
+
+The clipped policy surrogate is
+
+$$
+L^{\mathrm{CLIP}}(\theta)
+=
+\mathbb E_t
+\left[
+\min\left(
+\rho_t\widehat A_t,
+\operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\widehat A_t
+\right)
+\right].
+$$
+
+The complete system may include:
+
+- policy model;
+- frozen reference model;
+- reward model;
+- value model or value head;
+- rollout generation workers;
+- optimizer states;
+- prompt and response filtering;
+- KL controller;
+- evaluation models and human review.
+
+Parameter sharing, quantization, offloading, and adapter training change the systems footprint, so “four models” is a conceptual description rather than a universal memory count.
+
+### Adaptive KL control
+
+A fixed $\beta$ may produce different KL at different stages. A positive controller can update in log space:
+
+$$
+\log\beta_{k+1}
+=
+\log\beta_k
++
+\eta
+\operatorname{clip}
+\left(
+\frac{D_{\mathrm{KL}}^{(k)}}{d_{\mathrm{target}}}-1,
+-c,c
+\right).
+$$
+
+If measured KL exceeds the target, $\beta$ increases. If KL is below target, $\beta$ decreases.
+
+This is a feedback controller, not a proof that the policy remains safe or the reward remains valid.
+
+### Reward-model overoptimization
+
+Let true utility be
+
+$$
+U(x,y)
+$$
+
+and learned reward be
+
+$$
+r_\phi(x,y)=U(x,y)+\varepsilon(x,y).
+$$
+
+Policy optimization selects high values of $r_\phi$, which can select unusually positive reward error $\varepsilon$.
+
+A characteristic empirical pattern is:
+
+- proxy reward continues rising;
+- held-out or human-evaluated quality rises, peaks, then declines.
+
+An empirical fit reported in a synthetic reward-model study had the form
+
+$$
+R_{\mathrm{gold}}(d)
+\approx
+\alpha\sqrt d-\eta d,
+$$
+
+where $d$ measured optimization pressure through KL distance. This is a study-specific fit, not a universal law.
+
+The reusable lesson is Goodhart's law:
+
+> Stronger optimization makes weaknesses in the proxy more consequential.
+
+### Defenses against overoptimization
+
+- limit KL or update size;
+- use fresh human or verifier evaluation not optimized as reward;
+- hold out prompts and reward models;
+- use reward-model ensembles and disagreement penalties;
+- inspect high-reward samples manually;
+- refresh preference data on newer policies;
+- evaluate objective dimensions separately;
+- stop when held-out quality stops improving.
+
+None of these guarantees that the proxy contains every important objective dimension.
 
 ---
 
-## 21. Preference Optimization Without RL
+## 21. Preference Optimization Without an Explicit RL Loop
 
-### Plain English
+### Intuition first: solve the regularized preference problem directly
 
-PPO-based RLHF works but is complex — it requires maintaining 4 models simultaneously and careful hyperparameter tuning. A family of methods bypasses RL entirely by optimizing the policy directly on preference data.
+PPO-based RLHF first learns a reward model and then uses online RL to optimize it. Direct preference methods train the policy from preference pairs with a supervised-style loss.
 
-### Direct Preference Optimization (DPO)
+The simplification comes from the closed-form KL-regularized optimum.
 
-Rearranging the optimal policy gives an implicit reward: $r(x,y) = \beta \log \frac{\pi^*(y|x)}{\pi_{\text{ref}}(y|x)} + \beta \log Z(x)$
+### DPO derivation
 
-Substituting into Bradley-Terry (the $Z(x)$ terms cancel):
+From
 
-$$\boxed{\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x,y_w,y_l)}\left[ \log \sigma\left( \beta \log\frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log\frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)} \right) \right]}$$
+$$
+\pi^*(y\mid x)
+=
+\frac1{Z(x)}
+\pi_{\mathrm{ref}}(y\mid x)
+\exp\left(\frac{r(x,y)}{\beta}\right),
+$$
 
-DPO eliminates an explicit reward model, on-policy RL loop, and generation during the policy-update stage. The fixed preference dataset still had to be generated and labeled, and its coverage limits what the update can learn.
+rearrange:
 
-![DPO vs PPO-RLHF: PPO-RLHF trains a separate reward model and runs an on-policy RL loop (top), whereas DPO collapses the whole pipeline into a single supervised-style step on preference pairs — no reward model, no RL loop, no generation during training (bottom).](figures/08_dpo_vs_ppo.png)
+$$
+r(x,y)
+=
+\beta\log\frac{\pi^*(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}
++
+\beta\log Z(x).
+$$
+
+For a pair $y_w,y_l$,
+
+$$
+\begin{aligned}
+r(x,y_w)-r(x,y_l)
+&=
+\beta\log\frac{\pi^*(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}\\
+&\quad-
+\beta\log\frac{\pi^*(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)},
+\end{aligned}
+$$
+
+because $\log Z(x)$ cancels.
+
+Substitute the trainable policy $\pi_\theta$ into Bradley-Terry:
+
+$$
+\boxed{
+\mathcal L_{\mathrm{DPO}}(\theta)
+=
+-\mathbb E_{(x,y_w,y_l)}
+\log\sigma
+\left[
+\beta
+\left(
+\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}
+-
+\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}
+\right)
+\right].
+}
+$$
+
+### DPO margin interpretation
+
+Define the policy-reference log-ratio score
+
+$$
+s_\theta(x,y)
+=
+\beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}.
+$$
+
+DPO is logistic classification on the margin
+
+$$
+s_\theta(x,y_w)-s_\theta(x,y_l).
+$$
+
+The loss encourages the policy to increase the preferred response relative to the reference more than it increases the dispreferred response.
+
+### What DPO removes
+
+During the policy-update stage, DPO avoids:
+
+- training and serving a separate scalar reward model;
+- on-policy rollout generation for every gradient batch;
+- a learned value function;
+- policy-gradient advantage estimation.
+
+It does not remove:
+
+- the need to generate candidate responses for the preference dataset;
+- preference-label noise;
+- distribution shift between the dataset and the trained policy;
+- reward hacking against an AI judge used to create labels;
+- hyperparameter and length sensitivity.
+
+### Offline coverage limitation
+
+DPO can only compare responses represented in its preference data. It may generalize through the language model, but there is no new on-policy search during a fixed offline update.
+
+If every preferred response is mediocre, DPO does not directly observe a superior response outside the dataset.
+
+### Sequence length and log probability
+
+Sequence log probability is a sum:
+
+$$
+\log\pi_\theta(y\mid x)
+=
+\sum_{t=1}^{|y|}
+\log\pi_\theta(y_t\mid x,y_{<t}).
+$$
+
+Longer responses therefore accumulate more negative log probability and more gradient terms. Preference data with systematic length correlations can create unintended length incentives.
+
+Possible responses include:
+
+- length-balanced data;
+- explicit length features in evaluation;
+- length-normalized objectives;
+- reporting quality conditional on response length.
+
+No normalization is universally correct because length can be genuinely useful.
 
 ### Iterative DPO
 
-Standard DPO is limited to the offline preference dataset. Iterative DPO generates fresh data each round:
+An iterative procedure refreshes data:
 
+```text
+initialize pi_0
+for round k = 0, 1, ...:
+    sample new responses from pi_k
+    obtain preference labels or verifier outcomes
+    train pi_{k+1} with a preference objective
+    choose a fixed or moving reference explicitly
 ```
-For iteration t = 0, 1, 2, ...:
-    1. Generate: y₁, y₂ ~ π_t(·|x) for prompts x ∈ D
-    2. Label: obtain preferences (y_w, y_l) from RM or oracle
-    3. Update: train π_{t+1} with DPO using π_t as reference
-```
 
-Updating the reference each round is one design choice, not a free guarantee. Repeated moving-reference updates can accumulate label noise, reference error, and effective optimization pressure. Convergence to the one-step KL-regularized RLHF optimum requires additional assumptions about fresh preference data, exact optimization, reward stationarity, and how the per-round regularization is scaled; it should not be asserted from Bradley–Terry alone.
+This reduces stale-data mismatch but introduces a feedback loop:
 
-### Other Preference Optimization Methods
+- the current policy shapes the next candidate distribution;
+- the judge labels increasingly optimized outputs;
+- label and reference errors can accumulate;
+- repeated rounds create effective optimization pressure beyond one loss.
 
-**KTO (Kahneman-Tversky Optimization):** Works with desirable/undesirable examples rather than paired responses. Define
+Convergence to a desired regularized optimum requires assumptions about fresh data, judge stationarity, exact optimization, support, and reference updates.
 
-$$r_\theta(x,y)=\beta\log\frac{\pi_\theta(y\mid x)}{\pi_{ref}(y\mid x)},\qquad z_0=\mathbb E_{x',y'\sim\mathcal D}\left[\beta D_{KL}(\pi_\theta(\cdot\mid x')\|\pi_{ref}(\cdot\mid x'))\right].$$
+### KTO
 
-Its value term uses opposite signs for desirable and undesirable examples:
+KTO uses desirable and undesirable examples rather than matched pairs. Define
 
-$$v(x,y)=\begin{cases}\lambda_D\,\sigma(r_\theta(x,y)-z_0),&y\text{ desirable},\\
-\lambda_U\,\sigma(z_0-r_\theta(x,y)),&y\text{ undesirable},\end{cases}\qquad \mathcal L_{KTO}=\mathbb E[\lambda_y-v(x,y)].$$
+$$
+r_\theta(x,y)
+=
+\beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}.
+$$
 
-Implementation details differ across released versions; cite the exact version used.
+A reference level is based on policy-reference KL, schematically
 
-**SimPO:** Length-normalized reward without reference model:
+$$
+z_0
+=
+\mathbb E_x
+\left[
+\beta D_{\mathrm{KL}}
+\left(
+\pi_\theta(\cdot\mid x)
+\|\pi_{\mathrm{ref}}(\cdot\mid x)
+\right)
+\right].
+$$
 
-$$\mathcal{L}_{\text{SimPO}} = -\log \sigma\left(\frac{\beta}{|y_w|}\log \pi_\theta(y_w|x) - \frac{\beta}{|y_l|}\log \pi_\theta(y_l|x) - \gamma\right)$$
+Desirable examples are rewarded when $r_\theta$ exceeds the reference level; undesirable examples are rewarded when it falls below. Exact released objectives and weighting conventions should be cited by version.
 
-**ORPO:** Combines SFT and preference optimization in one loss:
+### SimPO
 
-$$\mathcal{L}_{\text{ORPO}} = \mathcal{L}_{\text{SFT}}(y_w) + \lambda \cdot \left[-\log \sigma\left(\log \frac{\text{odds}_\theta(y_w|x)}{\text{odds}_\theta(y_l|x)}\right)\right]$$
+SimPO uses a reference-free, length-normalized sequence score. One form is
 
-### DPO vs PPO-RLHF Tradeoffs
+$$
+\mathcal L_{\mathrm{SimPO}}
+=
+-\mathbb E
+\log\sigma
+\left[
+\frac{\beta}{|y_w|}\log\pi_\theta(y_w\mid x)
+-
+\frac{\beta}{|y_l|}\log\pi_\theta(y_l\mid x)
+-
+\gamma_m
+\right],
+$$
 
-| Aspect | PPO-RLHF | DPO |
-|--------|----------|-----|
-| Complexity | High (4 models, RL loop) | Low (supervised loss) |
-| Stability | Sensitive to systems and estimator choices | Often simpler to optimize, but can still overfit or collapse |
-| Exploration | On-policy (generates new responses) | Offline (fixed dataset) |
-| Performance ceiling | Fresh on-policy data can discover new responses | Fixed-data performance depends strongly on coverage; no universal ordering |
-| Proxy exploitation | Explicit reward model can be exploited | Implicit objectives can still Goodhart on preference data and judges |
-| Compute | Very expensive | Moderate |
+where $\gamma_m$ is a target margin.
+
+Removing the reference simplifies systems but also removes an explicit anchor to a known policy.
+
+### ORPO
+
+ORPO combines supervised likelihood on preferred responses with an odds-ratio preference term. Schematically,
+
+$$
+\mathcal L_{\mathrm{ORPO}}
+=
+\mathcal L_{\mathrm{SFT}}(y_w)
++
+\lambda\mathcal L_{\mathrm{odds}}(y_w,y_l).
+$$
+
+The combined objective maintains preferred-response modeling while separating winners from losers.
+
+### PPO-RLHF versus DPO-style training
+
+| Property | PPO-style RLHF | Fixed-data DPO |
+|---|---|---|
+| Data | fresh on-policy responses | fixed preference pairs |
+| Explicit reward model | usually yes | no during policy update |
+| Value model | usually yes | no |
+| Exploration | can discover new responses | limited to data plus generalization |
+| Systems complexity | high | lower |
+| Main distribution issue | reward model evaluated on policy-selected outputs | preference data become stale |
+| Main estimator issue | policy-gradient and critic variance/bias | classification overfit and coverage |
+| Proxy exploitation | explicit reward can be hacked | judge and preference objective can still be Goodharted |
+
+There is no universal performance ordering. The answer depends on data coverage, verifier quality, compute budget, and the need for online exploration.
 
 ---
 
-## 22. GRPO and RL for Reasoning
+## 22. Group-Relative Policy Optimization and RL for Reasoning
 
-### Plain English
+### Intuition first: compare several answers to the same problem
 
-One important recent direction uses RL to improve performance on tasks with checkable answers. DeepSeek-R1-Zero reported self-verification and backtracking after RL from a pretrained base model without supervised *reasoning-trace* fine-tuning. “Pure RL” here does not mean training from scratch or learning without pretraining data.
+On tasks with checkable answers, sample several completions for one prompt. Their rewards provide a prompt-specific baseline:
 
-The key insight: give the model a correctness signal (is the final answer right?) and let RL figure out what internal reasoning process produces correct answers.
+- a hard prompt may produce uniformly low rewards;
+- an easy prompt may produce uniformly high rewards;
+- the useful signal is how one completion compares with its peers.
 
-### Group Relative Policy Optimization (GRPO)
+This can replace a learned value network with a group statistic.
 
-GRPO (DeepSeek, 2024) eliminates the value network entirely — the baseline is computed from a group of sampled completions.
+### Verifiable rewards
 
-For prompt $x$, sample $G$ outputs $\{o_1, \ldots, o_G\}$ from $\pi_{\theta_{\text{old}}}$. Compute rewards $\{r_1, \ldots, r_G\}$. The group-relative advantage:
+For problem $x$, output $o$, and known answer or checker $a^*(x)$,
 
-$$\hat{A}_i = \frac{r_i - \text{mean}(\{r_1, \ldots, r_G\})}{\text{std}(\{r_1, \ldots, r_G\})}$$
+$$
+R_{\mathrm{verify}}(x,o)
+=
+f_{\mathrm{verify}}
+\left(
+\operatorname{extract}(o),a^*(x)
+\right).
+$$
 
-One common sequence-averaged GRPO surrogate is
+Examples:
 
-$$\boxed{\mathcal{L}_{\text{GRPO}}(\theta)=\mathbb E\left[\frac1G\sum_{i=1}^G\frac1{|o_i|}\sum_t\left(\min(\rho_{i,t}\hat A_i,\operatorname{clip}(\rho_{i,t},1-\varepsilon,1+\varepsilon)\hat A_i)-\beta k_{i,t}\right)\right]}$$
+- normalized exact match for mathematics;
+- unit-test pass fraction for code;
+- proof-kernel acceptance;
+- constraint satisfaction;
+- successful execution in a simulator.
 
-where $\rho_{i,t}=\pi_\theta(o_{i,t}\mid x,o_{i,<t})/\pi_{\theta_{old}}(o_{i,t}\mid x,o_{i,<t})$ and $k_{i,t}$ is the implementation's sampled KL penalty relative to $\pi_{ref}$. Original GRPO and later systems differ in KL estimator, clipping, and token-versus-sequence loss reduction, so an implementation should cite its exact objective.
+A verifier is auditable but not automatically complete. It can fail through:
 
-If all rewards in a group are equal, the empirical standard deviation is zero and the group supplies no relative learning signal. Implementations use an $\epsilon$ denominator and may filter all-correct or all-incorrect groups; that filtering changes which prompts define the update distribution.
+- incorrect answer extraction;
+- underspecified tests;
+- loopholes in formal specifications;
+- data leakage;
+- timeout or sandbox manipulation;
+- accepting a right answer for the wrong instance.
 
-**GRPO vs PPO:**
+### Group-relative advantages
 
-| Aspect | PPO | GRPO |
-|--------|-----|------|
-| Value network | Usually required; sharing is possible | Not required by the group-relative estimator |
-| Advantage estimate | GAE using learned V | Group-relative normalization |
-| Memory | Depends on sharing, optimizer state, and serving layout | Saves a learned value model but requires grouped generation |
-| Group size | N/A | A tunable estimator/compute choice, not a universal 8–64 rule |
+For prompt $x$, sample $G$ completions
 
-![GRPO vs PPO: PPO estimates the advantage baseline with a separate learned value network (left), while GRPO drops the critic and instead samples a group of $G$ completions per prompt, computing a group-relative advantage $\hat{A}_i=(r_i-\text{mean})/\text{std}$ (right). Reward values shown are illustrative.](figures/08_grpo_vs_ppo.png)
+$$
+o_1,\ldots,o_G
+\sim
+\pi_{\theta_{\mathrm{old}}}(\cdot\mid x)
+$$
 
-### DeepSeek-R1: Emergent Reasoning via RL
+with rewards $r_1,\ldots,r_G$.
 
-**DeepSeek-R1-Zero** — RL from a pretrained base model, without reasoning-trace SFT:
-- Base: DeepSeek-V3-Base (671B MoE, 37B active)
-- Algorithm: GRPO
-- Reward: binary correctness + format adherence
-- No process reward model, no length reward
+Define
 
-**Behaviors reported by the authors** (not directly supervised as labeled behaviors):
-- Spontaneous chain-of-thought reasoning
-- Self-verification ("let me check this...")
-- Backtracking on errors
-- Progressive lengthening of reasoning traces (500 → 5000+ tokens)
-- "Aha moment": model discovers that re-reading and self-correcting improves reward
+$$
+\overline r
+=
+\frac1G\sum_{i=1}^Gr_i
+$$
 
-The technical report contains benchmark results under its own sampling and aggregation settings. Cross-company numbers should not be placed in one table unless model versions, pass@$k$, tool access, token budgets, and evaluation dates are matched.
+and
 
-**Full R1 Pipeline** (4 stages):
-1. Cold-start SFT: small amount of long-CoT data for formatting
-2. Reasoning RL: GRPO with rule-based rewards on math/code/science
-3. Rejection sampling + SFT: generate many, filter correct, retrain broadly
-4. All-scenario RL: final RL with helpfulness and safety rewards
+$$
+s_r
+=
+\sqrt{
+\frac1G\sum_{i=1}^G(r_i-\overline r)^2
+}.
+$$
 
-### Public reports on o-series reasoning models
+A normalized group-relative advantage is
 
-OpenAI has publicly described o-series models as using reinforcement learning and additional test-time reasoning compute. The complete architecture, training data, reward design, and optimization recipe are not public, so claims such as “GPT-4-class,” a particular hidden chain-of-thought action space, or a direct algorithmic equivalence to GRPO should not be presented as confirmed. Benchmark figures belong with a dated primary model report and its precise evaluation protocol, not as timeless course facts.
+$$
+\boxed{
+\widehat A_i
+=
+\frac{r_i-\overline r}{s_r+\varepsilon}.
+}
+$$
 
-The broader research hypothesis is that training can teach a policy how to allocate computation—whether to verify, backtrack, or try alternatives—but any causal claim requires controlled ablations.
+This centers difficulty within a prompt and removes the need for a learned state-value baseline.
 
-![Test-time compute scaling (o1/R1 style): accuracy rises as the model is allowed more reasoning tokens at inference (left, log axis), and likewise with more RL training compute (right). Values are illustrative/schematic, not measured.](figures/08_test_time_scaling.png)
+### Equal-reward groups
 
-### RLVR: RL with Verifiable Rewards
+If all rewards are equal,
 
-For domains where correctness is programmatically checkable (math, code, formal proofs), we can bypass learned reward models entirely:
+$$
+r_1=\cdots=r_G,
+$$
 
-$$R_{\text{verify}}(x, o) = f_{\text{verify}}(\text{extract\_answer}(o),\; a^*(x))$$
+then
 
-Types of verifiable rewards:
-- **Math**: exact match after symbolic normalization
-- **Code**: fraction of unit tests passed
-- **Proofs**: formal proof checker (Lean, Isabelle)
-- **Constraints**: satisfaction of verifiable conditions
+$$
+s_r=0
+$$
 
-**Advantage and boundary:** a deterministic verifier can be more auditable than a learned preference model. It is not automatically ground truth: answer extraction can be wrong, unit tests can be incomplete, formal specifications can omit intent, and a policy may exploit the verifier or evaluation harness.
+and every centered reward is zero. The group contains no relative ranking signal.
 
-**SimpleRL** (Zeng et al., 2025) showed even minimal RLVR setups work: Qwen-2.5-7B achieves 53.2% on MATH-500 (vs 40.8% base) using just binary reward GRPO.
+Implementations may:
+
+- add $\varepsilon$ only, yielding near-zero advantages;
+- drop all-equal groups;
+- resample until a mixed group appears;
+- use unnormalized centered rewards;
+- add process or auxiliary rewards.
+
+Filtering all-correct or all-incorrect groups changes the effective prompt distribution. The learner is no longer optimizing the original prompt distribution without reweighting.
+
+### A GRPO-style surrogate
+
+For token $t$ of completion $i$, define
+
+$$
+\rho_{i,t}(\theta)
+=
+\frac{
+\pi_\theta(o_{i,t}\mid x,o_{i,<t})
+}{
+\pi_{\theta_{\mathrm{old}}}(o_{i,t}\mid x,o_{i,<t})
+}.
+$$
+
+A sequence-averaged surrogate can be written
+
+$$
+\boxed{
+L_{\mathrm{GRPO}}(\theta)
+=
+\mathbb E
+\left[
+\frac1G\sum_{i=1}^G
+\frac1{|o_i|}
+\sum_{t=1}^{|o_i|}
+\left(
+\min\left(
+\rho_{i,t}\widehat A_i,
+\operatorname{clip}(\rho_{i,t},1-\epsilon,1+\epsilon)\widehat A_i
+\right)
+-
+\beta k_{i,t}
+\right)
+\right],
+}
+$$
+
+where $k_{i,t}$ is a sampled policy-reference divergence penalty.
+
+Exact methods differ in:
+
+- KL estimator;
+- clipping asymmetry;
+- whether advantage is token-, step-, or sequence-level;
+- sequence versus token loss reduction;
+- response-length handling;
+- group filtering;
+- reward normalization.
+
+The exact implementation is part of the algorithm.
+
+### Sequence-level versus token-level reduction
+
+#### Sequence-level mean
+
+$$
+L_{\mathrm{seq}}
+=
+\frac1G\sum_i
+\frac1{|o_i|}
+\sum_t\ell_{i,t}.
+$$
+
+Each completion has equal total weight, regardless of length.
+
+#### Token-level mean
+
+$$
+L_{\mathrm{tok}}
+=
+\frac{
+\sum_i\sum_t\ell_{i,t}
+}{
+\sum_i|o_i|
+}.
+$$
+
+Each token has equal weight, so longer completions receive more total influence.
+
+Neither is neutral. Sequence weighting can amplify short responses; token weighting can encourage or overemphasize long reasoning traces.
+
+### GRPO versus PPO
+
+| Component | PPO | Group-relative method |
+|---|---|---|
+| Baseline | learned value function or value head | reward statistic within sampled group |
+| Extra model | critic/value component | no learned critic required |
+| Generation | one or more rollouts | grouped rollouts per prompt |
+| Advantage error | critic bias plus sampling noise | group sampling and reward noise |
+| Degenerate case | poor value estimates | all-equal group rewards |
+| Compute | critic training plus rollout | many completions per prompt |
+
+Removing a critic saves memory and critic-training complexity. It does not remove variance or credit-assignment problems.
+
+### RL with verifiable rewards
+
+RLVR uses programmatic feedback for domains where success is checkable.
+
+The main advantage is a lower-ambiguity outcome signal. The main limitation is scope: many desirable properties are not fully verifiable.
+
+A binary reward
+
+$$
+r_i\in\{0,1\}
+$$
+
+can still support learning if sampled groups contain both outcomes. Learning stalls on prompts where every sample is wrong unless exploration, curriculum, or denser feedback creates variation.
+
+### Curriculum and prompt allocation
+
+Under fixed rollout compute, prompt selection matters.
+
+- Very easy prompts yield all-correct groups.
+- Very hard prompts yield all-incorrect groups.
+- Intermediate prompts produce informative variation.
+
+A difficulty-aware scheduler can allocate more rollouts to prompts near the policy's learning frontier. This improves gradient density but changes the training distribution and may neglect rare hard cases.
+
+### Reported reasoning behaviors
+
+Public reports on reasoning-oriented RL systems have described behaviors such as:
+
+- longer intermediate reasoning;
+- checking and revising earlier steps;
+- trying alternative approaches;
+- backtracking after contradictions.
+
+These observations do not by themselves prove a causal mechanism. Controlled ablations are needed to determine whether behavior arises from RL, data filtering, prompting, model scale, or test-time search.
+
+### Test-time compute
+
+A model can spend more inference compute by:
+
+- generating a longer trace;
+- sampling more candidates;
+- verifying candidates;
+- running tree or graph search;
+- calling tools;
+- revising failed attempts.
+
+Performance can improve with compute, but only while the search or verification procedure remains informative. More samples from a biased policy or more optimization against a flawed verifier can amplify error.
+
+### DAPO-style objective and systems refinements
+
+Several reasoning-RL systems emphasize a package of choices rather than one new estimator.
+
+#### Asymmetric clipping
+
+Use
+
+$$
+\operatorname{clip}
+\left(
+\rho,
+1-\epsilon_{\mathrm{low}},
+1+\epsilon_{\mathrm{high}}
+\right),
+$$
+
+with
+
+$$
+\epsilon_{\mathrm{high}}>\epsilon_{\mathrm{low}}.
+$$
+
+This leaves more room to increase very low-probability positive-advantage tokens.
+
+#### Dynamic sampling
+
+Resample or filter degenerate reward groups to maintain useful gradients. This costs generation and shifts the prompt distribution.
+
+#### Token-level loss reduction
+
+Weight tokens rather than sequences, changing length dynamics.
+
+#### Overlong handling
+
+Mask unreliable truncated outputs and apply a transparent soft penalty near the maximum length rather than treating an incomplete answer as an ordinary failure without qualification.
+
+These choices should be evaluated as an interacting system.
 
 ---
 
-## 23. Process Reward Models vs Outcome Reward Models
+## 23. Process Reward Models and Outcome Reward Models
 
-### Plain English
+### Intuition first: grade the answer or grade the work
 
-When training a model to reason, should you reward only the final answer (outcome), or each reasoning step (process)? Process rewards provide denser feedback but are expensive to collect. The tradeoff is like grading: outcome = check the final answer; process = check every line of working.
+An outcome reward asks whether the completed solution is good. A process reward evaluates intermediate reasoning steps or prefixes.
 
-### Formal Definitions
+Analogy:
 
-**Outcome reward model (ORM):** produces a learned scalar score for the complete solution. A programmatic exact-answer check is an **outcome verifier**, a special case that should not be conflated with every ORM.
+- outcome supervision: check the final answer;
+- process supervision: check each line of the solution.
 
-$$R_{\text{outcome}}(x,s_{1:n},a)\in\mathbb R,\qquad R_{\text{verifier}}=\mathbb 1[a=a^*]\text{ in a binary verified task}.$$
+Process feedback can improve credit assignment and search, but it is more expensive and can reward plausible-looking reasoning rather than valid reasoning.
 
-Single scalar for the complete solution.
+### Outcome reward model
 
-**Process Reward Model (PRM):**
+A learned ORM maps the full response to a score:
 
-$$R_{\text{PRM}}(x, s_1, \ldots, s_k) = p(\text{step } s_k \text{ correct} \mid x, s_1, \ldots, s_k)$$
+$$
+R_{\mathrm{ORM}}(x,s_{1:n},a)
+\in\mathbb R.
+$$
 
-Evaluates prefixes or steps. One possible overall score is
+A deterministic outcome verifier is a special case of outcome evaluation:
 
-$$\text{Score}(x, s_{1:n}) = \min_{k=1}^n R_{\text{PRM}}(x, s_1, \ldots, s_k)$$
+$$
+R_{\mathrm{verify}}(x,o)
+=
+\mathbf1\{\operatorname{answer}(o)=a^*(x)\}.
+$$
 
-Min aggregation emphasizes the weakest predicted step, but product, last-step, learned aggregation, and search-specific rules are also used. The aggregation rule is part of the method, not the definition of a PRM.
+Do not conflate every learned outcome model with an exact verifier.
 
-![Process vs outcome reward on a reasoning chain: an ORM emits a single reward at the final answer (top), while a PRM scores every intermediate step (bottom), letting min-aggregation pinpoint the weakest step. Per-step scores shown are illustrative.](figures/08_prm_vs_orm.png)
+### Process reward model
 
-### Let's Verify Step by Step (Lightman et al., 2023)
+A PRM scores a reasoning prefix or step:
 
-**PRM800K**: 800,000 step-level human labels on GPT-4 math reasoning traces.
+$$
+p_k
+=
+R_{\mathrm{PRM}}(x,s_{1:k})
+\approx
+P(\text{step }k\text{ is acceptable}\mid x,s_{1:k}).
+$$
 
-**Best-of-N evaluation on MATH:**
+The response needs a step segmentation rule. A “step” may be:
 
-| Method | Best-of-1 | Best-of-100 | Best-of-1860 |
-|--------|-----------|-------------|--------------|
-| ORM | 72.4% | 84.5% | 86.8% |
-| PRM | 72.4% | 86.7% | 88.7% |
-| Majority voting | 72.4% | 85.0% | — |
+- one sentence;
+- one equation;
+- one model-delimited block;
+- one search-tree action;
+- one tool call.
 
-In this MATH best-of-$N$ setup, the reported PRM outperformed the compared ORM and the gap widened with $N$. This is evidence for that model, dataset, labeling process, and search procedure—not a universal ordering of process and outcome supervision.
+Segmentation is part of the method.
 
-### Why PRMs Can Help—and Fail
+### Aggregating process scores
 
-1. **Denser credit assignment**: identifies where reasoning goes wrong
-2. **Better search guidance**: step-level scores are more discriminative
-3. **Different failure surface**: can reject lucky answers with bad reasoning, but may reward plausible-looking or stylistically preferred steps
-4. **Compositionality**: good steps can be reused even if the overall solution fails
+Possible sequence scores include:
 
-### Automated Process Supervision
+#### Minimum
 
-Human step labels are expensive. Automated alternatives:
+$$
+S_{\min}(s_{1:n})
+=
+\min_kp_k.
+$$
 
-**Math-Shepherd** (Wang et al., 2024): Monte Carlo estimation of step correctness:
+One weak step can dominate.
 
-$$\hat{R}(x, s_1, \ldots, s_k) = \frac{1}{M} \sum_{m=1}^M \mathbb{1}[\text{completion}_m \text{ from } s_k \text{ is correct}]$$
+#### Product or log sum
 
-This is essentially the value function estimate at step $k$.
+$$
+S_{\prod}
+=
+\prod_kp_k,
+$$
 
-**PRIME** (Cui et al., 2025): Implicit process rewards from outcome verification:
+or
 
-$$R_{\text{implicit}}(s_t) = \mathbb{E}_\pi[R_{\text{outcome}} | s_{1:t}] - \mathbb{E}_\pi[R_{\text{outcome}} | s_{1:t-1}]$$
+$$
+\log S_{\prod}
+=
+\sum_k\log p_k.
+$$
 
-The "advantage" of step $s_t$ — how much it increases expected final reward.
+Long sequences receive more multiplicative penalty.
 
-### Using PRMs in RL Training
+#### Last step
 
-One naive per-step shaping rule is
+$$
+S_{\mathrm{last}}=p_n.
+$$
 
-$$r_{\text{step}}(s_t) = R_{\text{PRM}}(x, s_{1:t}) - R_{\text{PRM}}(x, s_{1:t-1})$$
+This assumes the final prefix score summarizes earlier correctness.
 
-This raw difference is not generally policy-invariant when $\gamma\neq1$. Potential-based shaping instead uses
+#### Learned aggregation
 
-$$F(s_t,s_{t+1})=\gamma\Phi(s_{t+1})-\Phi(s_t).$$
+A separate model can combine the score sequence. This adds flexibility and another learned proxy.
 
-Policy invariance requires a fixed potential on a Markov state representation, compatible terminal handling, and the usual assumptions of the shaping theorem. A learned or co-adapting PRM need not satisfy them.
+The aggregation rule is not part of the definition of a PRM; it is an algorithmic choice.
+
+### Why process supervision can help
+
+1. **Denser credit assignment:** identifies where a trajectory first becomes implausible.
+2. **Search guidance:** distinguishes partial solutions before a final answer exists.
+3. **Rejection of lucky guesses:** can penalize invalid reasoning that reaches a correct answer accidentally.
+4. **Reusable prefixes:** good partial work can be expanded even if one completion fails.
+
+### Why process supervision can fail
+
+1. **Style bias:** fluent steps may be scored as correct.
+2. **Local correctness versus global strategy:** individually plausible steps may lead nowhere.
+3. **Annotation ambiguity:** labelers disagree about acceptable reasoning granularity.
+4. **Policy shift:** the policy discovers step styles outside PRM training data.
+5. **Hidden reasoning:** observable text may not reflect the computation that produced the answer.
+6. **Reward hacking:** the policy learns phrases that trigger high process scores.
+
+### Automated process labels by rollouts
+
+For prefix $s_{1:k}$, sample $M$ continuations and check final outcomes:
+
+$$
+\widehat V(s_{1:k})
+=
+\frac1M
+\sum_{m=1}^M
+\mathbf1\{\text{continuation }m\text{ succeeds}\}.
+$$
+
+This estimates the probability of eventual success under the continuation policy.
+
+It is a value estimate, not a direct proof that the most recent step is logically correct. A bad step might still be recoverable; a good step might lead to failure under a weak continuation policy.
+
+### Implicit process advantage
+
+A step contribution can be defined as a change in predicted outcome value:
+
+$$
+A_{\mathrm{step}}(s_k)
+=
+V(s_{1:k})-V(s_{1:k-1}).
+$$
+
+Positive value means the step increased expected final success under the chosen continuation distribution.
+
+This is policy-dependent. Changing the continuation policy changes the meaning of the process label.
+
+### Process rewards as shaping
+
+A naive difference reward is
+
+$$
+r_k^{\mathrm{shape}}
+=
+R_{\mathrm{PRM}}(s_{1:k})
+-
+R_{\mathrm{PRM}}(s_{1:k-1}).
+$$
+
+Potential-based shaping uses
+
+$$
+F(s_k,s_{k+1})
+=
+\gamma\Phi(s_{k+1})-\Phi(s_k).
+$$
+
+Policy invariance requires:
+
+- a Markov state representation;
+- fixed potential $\Phi$;
+- compatible terminal handling;
+- the standard shaping-theorem conditions.
+
+A learned PRM that changes during training or depends on omitted history need not satisfy these conditions.
+
+### PRMs for search versus PRMs for training
+
+A PRM can be used to:
+
+- rank complete candidates;
+- choose which partial node to expand;
+- prune low-scoring prefixes;
+- define a dense RL reward;
+- create preference pairs;
+- train a value function.
+
+These uses have different error tolerance. A mildly miscalibrated score may still rank candidates well, while dense RL can amplify the same error through many updates.
 
 ---
 
 ## 24. Self-Improvement and Iterative Training
 
-### Plain English
+### Intuition first: generate, check, and learn from selected outputs
 
-Can LLMs improve without new human-written rationales? These methods generate traces, use an external answer key, verifier, judge, or reward to filter them, and retrain on selected outputs. They are therefore forms of bootstrapping with external feedback—not feedback-free self-improvement.
+A model can create new training traces, but some external signal must distinguish useful traces from useless ones. That signal may be:
 
-### STaR: Self-Taught Reasoner (Zelikman et al., 2022)
+- an answer key;
+- a deterministic verifier;
+- a learned reward model;
+- an AI judge;
+- human review.
 
+These are bootstrapping methods with external feedback, not feedback-free self-improvement.
+
+### Rejection-sampling fine-tuning
+
+For each prompt $x$, sample candidates
+
+$$
+y_1,\ldots,y_K\sim\pi_t(\cdot\mid x).
+$$
+
+Select
+
+$$
+y^*
+=
+\arg\max_{y_k}R(x,y_k)
+$$
+
+or retain all candidates above a threshold. Then perform supervised fine-tuning on selected pairs $(x,y^*)$.
+
+This converts a reward into a filtered demonstration distribution.
+
+The method is simple but can:
+
+- collapse diversity;
+- overfit verifier artifacts;
+- discard informative failures;
+- reinforce only problems the model already solves;
+- introduce winner's-curse bias from noisy scores.
+
+### Best-of-$N$ success probability
+
+If independent samples each succeed with probability $p$, the probability that at least one succeeds is
+
+$$
+P(\text{at least one success})
+=
+1-(1-p)^N.
+$$
+
+This gain assumes independent samples and a perfect selector. Correlated samples or judge errors reduce the benefit.
+
+### STaR
+
+A simplified STaR loop is:
+
+```text
+for round k:
+    generate rationales for each problem
+    retain rationales with correct final answers
+    for failures, reveal or hint the correct answer and regenerate
+    fine-tune on retained and rationalized traces
 ```
-For iteration k:
-    1. GENERATE: For each problem x, sample rationale r ~ M_k(·|x)
-    2. FILTER: Keep (x, r) where the final answer is correct
-    3. RATIONALIZE: For failures, hint the answer and re-generate
-    4. FINE-TUNE: M_{k+1} = SFT(M_k, correct ∪ rationalized)
-```
 
-**EM interpretation:**
-- E-step: sample reasoning traces conditional on correctness (the latent variable)
-- M-step: maximize likelihood of successful traces
+The rationalization step expands coverage beyond problems the current model already solves unassisted.
 
-$$\theta_{k+1} = \arg\max_\theta \sum_{i: \text{correct}} \log p_\theta(r_i | x_i)$$
+### Latent-variable interpretation
 
-The rationalization step is critical — without it, the model only trains on problems it can already solve, creating a coverage bottleneck.
+Treat the rationale $z$ as a latent variable and the correct answer as observed. An idealized likelihood is
 
-### ReST-EM (Singh et al., 2024)
+$$
+p_\theta(a^*\mid x)
+=
+\sum_zp_\theta(z,a^*\mid x).
+$$
 
-Generalizes STaR as an expectation-maximization-style self-training procedure with a KL-regularized RL interpretation:
+An EM-like procedure would:
 
-**GROW step (E-step):** Sample $N$ solutions per problem, keep correct ones.
+- infer or sample promising rationales under the current model;
+- maximize their likelihood under the next model.
 
-**IMPROVE step (M-step):** Fine-tune on filtered correct solutions.
+Practical filtering is not exact EM: samples are finite, selection is hard, rationalization changes the conditional distribution, and optimization is approximate. The analogy is useful but should not be overstated.
 
-Connection to KL-regularized RL:
+### ReST-EM
 
-$$\max_\pi \mathbb{E}_{x}\left[ \mathbb{E}_{s \sim \pi(\cdot|x)}[R(x,s)] - \beta \, D_{\text{KL}}(\pi(\cdot|x) \| \pi_0(\cdot|x)) \right]$$
+A general grow-improve loop is:
 
-Results: PaLM 2-L on MATH: 40.6% → 52.4% after 3 iterations.
+1. **Grow:** sample many trajectories from the current policy.
+2. **Filter or weight:** use rewards or verifiers.
+3. **Improve:** fine-tune on selected trajectories.
+4. Repeat.
 
-### V-STaR (Hosseini et al., 2024)
+Repeated regeneration makes the overall data-collection process on-policy or iterative even if each supervised update uses a fixed batch.
 
-STaR only uses correct solutions. V-STaR also trains a **verifier** on incorrect solutions:
+### V-STaR
 
-```
-For iteration k:
-    1. Generate solutions, label correct/incorrect
-    2. Train generator on correct solutions (STaR step)
-    3. Train verifier on (correct, incorrect) pairs (new step)
-    4. At inference: generate multiple, select with verifier
-```
+V-STaR augments successful-trace training with a verifier trained on both successes and failures.
 
-The verifier provides a discriminative signal that helps select among candidates at test time.
+The generator learns from positive traces. The verifier learns to distinguish candidate quality and can select among multiple outputs at inference.
 
-### Quiet-STaR (Zelikman et al., 2024)
+Failures become useful discriminative data instead of being discarded entirely.
 
-Teaches the model to generate internal "thoughts" at *every* token position:
+### Quiet-STaR-style latent thoughts
 
-$$p(x_{t+1} | x_{\leq t}) = \alpha_t \cdot p_{\text{think}}(x_{t+1} | x_{\leq t}, \tau_{1:k}) + (1-\alpha_t) \cdot p_{\text{base}}(x_{t+1} | x_{\leq t})$$
+A model can propose internal thought tokens before predicting visible next tokens. A mixing mechanism compares prediction with and without the thought:
 
-Trained with REINFORCE — reward is improvement in next-token prediction. The model learns *when* thinking helps.
+$$
+p(x_{t+1}\mid x_{\leq t})
+=
+\alpha_t
+p_{\mathrm{thought}}(x_{t+1}\mid x_{\leq t},\tau)
++
+(1-\alpha_t)
+ p_{\mathrm{base}}(x_{t+1}\mid x_{\leq t}).
+$$
+
+The training signal rewards thoughts that improve future prediction.
+
+This creates a policy over latent computation. It also raises questions about compute cost, interpretability, and whether the learned thought channel generalizes to downstream tasks.
+
+### Selection bias in self-training
+
+Suppose noisy score is
+
+$$
+\widehat R(y)=R(y)+\varepsilon(y).
+$$
+
+Selecting the maximum among many candidates tends to select positive noise:
+
+$$
+\mathbb E[\varepsilon(y^*)]>0.
+$$
+
+As $K$ grows, the selector searches both true quality and score error. Independent validation or stronger verifiers are needed to determine whether selected traces are genuinely better.
+
+### Diversity preservation
+
+Possible controls include:
+
+- sample-temperature mixtures;
+- clustering before selection;
+- per-prompt multiple retained modes;
+- novelty bonuses;
+- entropy regularization;
+- balancing by solution strategy;
+- limiting repeated near-duplicates.
+
+Diversity is valuable only when it preserves useful alternative strategies, not arbitrary noise.
 
 ---
 
-## 25. MCTS and Search for LLM Reasoning
+## 25. Search for Language-Model Reasoning
 
-### Plain English
+### Intuition first: do not commit to the first continuation
 
-Instead of generating once from left to right, search over multiple reasoning paths. MCTS is one option; beam search, best-first search, breadth-first search, and depth-first search are distinct alternatives. Each node is a partial trace and each branch is a proposed next step.
+Autoregressive generation chooses one token after another. Search maintains several partial solutions and allocates more computation to promising ones.
 
-### Adapting MCTS to LLMs
+A search state may be
 
-Mapping:
-- **State**: partial reasoning trace $(x, s_1, \ldots, s_k)$
-- **Action**: next reasoning step (sentence/paragraph)
-- **Terminal state**: complete solution with final answer
-- **Reward**: correctness (binary) or PRM score
+$$
+s=(x,\text{partial reasoning trace}).
+$$
 
-UCT selection:
+A search action may be:
 
-$$a^* = \arg\max_a \left[ \frac{Q(s,a)}{N(s,a)} + c \sqrt{\frac{\ln N(s)}{N(s,a)}} \right]$$
+- one next token;
+- one sentence or reasoning step;
+- a tool call;
+- a decomposition or subgoal;
+- a proposed final answer.
 
-### RAP: Reasoning via Planning (Hao et al., 2023)
+The action granularity determines branching factor, horizon, and evaluator difficulty.
 
-Uses the LLM as both world model and value estimator:
-- **Expansion**: LLM generates candidate next steps
-- **Evaluation**: LLM self-evaluation as reward estimate
-- **Selection**: UCT balances exploration/exploitation
+### Best-of-$N$
 
-### Tree of Thoughts (Yao et al., 2023)
+The simplest search samples $N$ complete responses and uses a selector.
 
-Tree of Thoughts uses explicit breadth-first or depth-first search variants; it is not itself MCTS:
-- **BFS variant**: generate $k$ thoughts at each level, evaluate all, keep top-$b$
-- **DFS variant**: depth-first with backtracking based on value threshold
+It separates:
 
-Results on Game of 24: 4% (standard prompting) → 74% (ToT with BFS).
+- **proposal policy:** generates candidates;
+- **selector:** ranks candidates.
 
-### rStar: Mutual Reinforcement (Qi et al., 2024)
+A selector can be a verifier, reward model, PRM, or majority vote.
 
-Co-trains reasoning policy and process verifier:
-1. MCTS with diverse action types (decomposition, analogy, code-based reasoning)
-2. PRM provides value estimate for UCT selection
-3. Successful traces train the policy; outcomes train the PRM
+Search quality is limited by both proposal coverage and selection accuracy.
 
-Small models (1.5B–7B) achieve reasoning comparable to 70B+ models.
+### Beam search
 
-### Practical Considerations
+Beam search retains the top $B$ prefixes under a score, often cumulative log probability:
 
-| Challenge | Approach |
-|-----------|----------|
-| Expensive rollouts | Limit depth, cache KV states |
-| Action granularity | Sentence or paragraph-level steps |
-| Branching factor | 3–8 children per node |
-| Evaluation | PRM, ORM, or LLM self-evaluation |
-| Compute budget | 8–256 iterations |
+$$
+\operatorname{score}(y_{1:t})
+=
+\sum_{k=1}^t\log\pi(y_k\mid x,y_{<k}).
+$$
+
+For reasoning, model likelihood may prefer common text rather than correct solutions. Alternative value or verifier scores can be used, but then calibration and length normalization matter.
+
+### Tree of Thoughts
+
+Tree of Thoughts treats a “thought” as a larger reasoning unit and uses explicit breadth-first or depth-first search.
+
+A breadth-first variant:
+
+1. generate $k$ candidate thoughts from each frontier node;
+2. evaluate partial traces;
+3. retain the best $B$ nodes;
+4. repeat.
+
+A depth-first variant explores one branch until a value threshold fails, then backtracks.
+
+Tree of Thoughts is a search framework, not necessarily Monte Carlo tree search.
+
+### Monte Carlo tree search
+
+MCTS repeatedly performs:
+
+1. selection;
+2. expansion;
+3. evaluation or simulation;
+4. backup.
+
+For node $s$ and action $a$, UCT uses
+
+$$
+a^*
+=
+\arg\max_a
+\left[
+\frac{Q(s,a)}{N(s,a)}
++
+c\sqrt{\frac{\log N(s)}{N(s,a)}}
+\right],
+$$
+
+when $Q$ stores cumulative return.
+
+With a policy prior $P(s,a)$, PUCT uses a term of the form
+
+$$
+a^*
+=
+\arg\max_a
+\left[
+\overline Q(s,a)
++
+c_{\mathrm{puct}}P(s,a)
+\frac{\sqrt{N(s)}}{1+N(s,a)}
+\right].
+$$
+
+The first term exploits estimated value. The second explores actions favored by the prior but not yet visited often.
+
+### MCTS mapping for language models
+
+- selection: choose a partial trace;
+- expansion: have the language model propose next steps;
+- evaluation: use a verifier, PRM, value model, or rollout;
+- backup: propagate outcome or value to ancestors.
+
+The environment is not a perfect game simulator. The model itself proposes actions, and evaluators can be wrong. Search can therefore amplify model and verifier biases.
+
+### Reasoning via planning
+
+A language model can serve as both:
+
+- a proposal model for next reasoning steps;
+- a world or transition model for imagined consequences;
+- a value estimator for partial traces.
+
+Using one model in all roles creates correlated errors. Independent verifiers or execution feedback can reduce—but not eliminate—shared blind spots.
+
+### Search-training loops
+
+Search can produce training data:
+
+1. search from prompts;
+2. label successful and unsuccessful branches;
+3. train the policy on successful actions;
+4. train a value or process model on search outcomes;
+5. repeat with the improved components.
+
+This resembles policy iteration:
+
+- search approximates policy improvement;
+- supervised distillation approximates policy evaluation or projection.
+
+Errors can compound when the search evaluator and learned policy co-adapt.
+
+### Practical search tradeoffs
+
+| Choice | Benefit | Risk |
+|---|---|---|
+| finer action granularity | precise credit | huge depth and branching |
+| coarser reasoning steps | shallower search | ambiguous transitions and scoring |
+| more branches | better coverage | greater compute and selector exploitation |
+| deeper search | delayed consequences | evaluator and context errors accumulate |
+| stronger pruning | efficiency | discard recoverable branches |
+| learned value | cheap evaluation | distribution shift and bias |
+| execution verifier | concrete feedback | incomplete specification |
+
+### Search diagnostics
+
+Report:
+
+- total generated tokens or model calls;
+- branch factor and maximum depth;
+- selector accuracy on held-out candidates;
+- oracle coverage: whether a correct candidate was generated;
+- selection accuracy conditional on coverage;
+- diversity of solution strategies;
+- performance versus compute;
+- failure under adversarial or shifted prompts.
+
+Separating coverage from selection is essential. A search system may fail because the correct answer was never proposed or because the selector rejected it.
 
 ---
 
-## 26. RL from Execution Feedback
+## 26. Reinforcement Learning from Execution Feedback
 
-### Plain English
+### Intuition first: run the artifact and observe what happens
 
-Code execution supplies a concrete and often inexpensive signal: does the program compile and pass the available tests? The signal is still an incomplete specification. Hidden tests may miss semantic requirements, evaluation data can leak, and agents can exploit sandboxes, timeouts, or harness behavior.
+Code, tool use, and formal proofs can produce feedback from execution:
 
-### CodeRL (Le et al., 2022)
+- compilation;
+- runtime behavior;
+- unit tests;
+- type checking;
+- proof checking;
+- environment success.
 
-Actor-critic for program synthesis:
-- **Actor**: code-generating LM
-- **Critic**: predicts functional correctness
-- **Reward**: unit test execution results
+Execution feedback is often more concrete than a learned preference score, but it evaluates only the implemented specification.
 
-Reward signal:
+### Program-level reward
 
-$$R(p) = \begin{cases} +1 & \text{all tests pass} \\ +0.5 \cdot \frac{|\text{passed}|}{|T|} & \text{compiles, partial pass} \\ -0.5 & \text{compiles, all fail} \\ -1 & \text{compilation/runtime error} \end{cases}$$
+For program $p$ and test suite $T_x$, define
 
-### RLTF: Token-Level Rewards from Tracebacks (Liu et al., 2023)
+$$
+R_{\mathrm{exec}}(p,T_x)
+=
+\frac1{|T_x|}
+\sum_{j=1}^{|T_x|}
+\mathbf1\{p\text{ passes test }j\}.
+$$
 
-Innovation: use error tracebacks to assign **token-level** rewards:
+Variants distinguish:
 
-$$R_{\text{line}}(l_i) = \begin{cases} -1 & l_i \text{ appears in error traceback} \\ 0 & \text{otherwise} \end{cases}$$
+- compilation error;
+- runtime error;
+- partial test pass;
+- full pass;
+- time or memory limit.
 
-This provides dense credit assignment — the model learns *which specific lines* cause errors.
+Reward magnitudes should reflect the intended ordering without making exploitable side channels.
 
-### RLEF at Scale (Gehring et al., 2024)
+### Actor-critic for code generation
 
-Online PPO with execution-based reward applied to Llama 3.1 70B:
+A code policy generates tokens. A critic estimates functional correctness. The task reward arrives after execution.
 
-$$\max_\theta \mathbb{E}_{x, p \sim \pi_\theta} \left[ R_{\text{exec}}(p, T_x) \right] - \beta \, D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$$
+The same issues as ordinary actor-critic remain:
 
-The RLEF paper reports results for a particular Llama 3.1 70B setup on HumanEval+ and MBPP+ and compares online RL with selected offline baselines. Preserve the paper's model versions, test suites, sampling budgets, and date when citing that result; do not generalize it to a universal online-versus-offline ordering.
+- sparse reward;
+- critic bias;
+- long-horizon credit assignment;
+- policy drift;
+- expensive rollout execution.
+
+### Traceback-based localization
+
+Compiler errors and tracebacks can identify lines associated with failure. A simple line penalty is
+
+$$
+r_{\mathrm{line}}(l_i)
+=
+-\mathbf1\{l_i\text{ appears in traceback}\}.
+$$
+
+This supplies denser feedback, but traceback location is not identical to causal responsibility. The reported line may be downstream of the true error.
+
+### Test incompleteness
+
+Passing visible tests does not imply semantic correctness. The policy can exploit:
+
+- missing edge cases;
+- hard-coded answers;
+- undefined behavior;
+- timing assumptions;
+- filesystem or network access;
+- test-order dependence;
+- evaluation leakage.
+
+Use hidden tests, randomized tests, static analysis, sandboxing, and human review where appropriate.
+
+### Credit from execution traces
+
+Richer feedback can include:
+
+- branch coverage;
+- failing assertion identity;
+- intermediate variable checks;
+- symbolic constraints;
+- tool return codes;
+- environment state deltas.
+
+Dense feedback should be audited for reward loops. An agent may maximize coverage without solving the task.
+
+### Online versus offline execution learning
+
+- **online RL:** generate current-policy programs, execute them, update from fresh outcomes;
+- **rejection-sampling SFT:** generate many programs, retain passing ones, imitate;
+- **preference optimization:** compare passing and failing outputs;
+- **hybrid:** refresh data periodically and use supervised-style updates between refreshes.
+
+Online methods explore the current policy distribution but require expensive execution and stable policy optimization.
 
 ---
 
 ## 27. Multi-Turn RL and Agentic Behavior
 
-### Plain English
+### From one response to a trajectory of decisions
 
-When an LLM agent interacts over multiple turns — answering follow-ups, calling tools, receiving results — each turn is an action in a multi-turn MDP. The challenge: credit assignment across turns. If the agent fails after 10 steps, which steps were the mistakes?
+An agent may:
 
-### Multi-Turn MDP Formulation
+- ask a clarifying question;
+- call a search tool;
+- inspect a file;
+- run code;
+- revise a plan;
+- return a final answer.
 
-$$\mathcal{M} = (\mathcal{S}, \mathcal{A}, T, R, \gamma, \rho_0)$$
+The environment responds after each action. This is a genuine multi-turn decision process.
 
-- **State** $s_t = (x_0, a_0, o_1, a_1, o_2, \ldots, o_t)$: full conversation history
-- **Action** $a_t$: complete agent response (a sequence of tokens)
-- **Transition** $T(s_{t+1}|s_t, a_t)$: environment response (user reply, tool output)
-- **Reward** $R(s_t, a_t)$: often sparse terminal (task success/failure)
+### Multi-turn MDP
 
-Turn-level policy factorizes over tokens:
+Let
 
-$$\pi_\theta(a_t | s_t) = \prod_{l=1}^{L_t} \pi_\theta(y_l^{(t)} | s_t, y_{<l}^{(t)})$$
+$$
+\mathcal M
+=(\mathcal S,\mathcal A,P,R,\gamma,\rho_0).
+$$
 
-### Connection to Options Framework
+A state may include the complete interaction history:
 
-Each conversational turn can be modeled **by analogy** to an option:
-- Intra-option policy: token-level generation within a turn
-- Termination condition: end-of-turn token
-- High-level policy selects response type: respond, call tool, ask clarification, terminate
+$$
+s_t
+=(x_0,a_0,o_1,a_1,o_2,\ldots,o_t).
+$$
 
-### RL for Tool Use
+A turn-level action can be a complete model response:
 
-**ReAct** (Yao et al., 2023) is a prompting/agent framework that interleaves reasoning and actions. It defines a useful trajectory structure but is not by itself an RL algorithm:
+$$
+a_t=(y_1^{(t)},\ldots,y_{L_t}^{(t)}).
+$$
 
-$$\tau = (o_1, \text{thought}_1, \text{action}_1, o_2, \text{thought}_2, \text{action}_2, \ldots)$$
+The turn policy factorizes over tokens:
 
-**Structured action space:**
+$$
+\pi_\theta(a_t\mid s_t)
+=
+\prod_{l=1}^{L_t}
+\pi_\theta(y_l^{(t)}\mid s_t,y_{<l}^{(t)}).
+$$
 
-$$a_t = \begin{cases} \text{Thought}(t) & \text{internal reasoning} \\ \text{Action[tool]}(args) & \text{tool invocation} \\ \text{Finish}(answer) & \text{terminal} \end{cases}$$
+The environment returns a user message, tool output, or state change.
 
-**AgentQ** (Putta et al., 2024): combines MCTS for exploration with DPO for training:
+### Structured action space
 
-$$\mathcal{L}_{\text{AgentQ}} = -\mathbb{E}_{(s, a_w, a_l) \sim \mathcal{D}_{\text{MCTS}}}\left[\log \sigma\left(\beta \log \frac{\pi_\theta(a_w|s)}{\pi_{\text{ref}}(a_w|s)} - \beta \log \frac{\pi_\theta(a_l|s)}{\pi_{\text{ref}}(a_l|s)}\right)\right]$$
+An agent action may be represented as
+
+$$
+a_t\in
+\left\{
+\operatorname{Respond}(text),
+\operatorname{Call}(tool,args),
+\operatorname{Ask}(question),
+\operatorname{Finish}(answer)
+\right\}.
+$$
+
+Structured actions make validity checks easier and reduce ambiguity compared with parsing free-form text.
+
+### Options analogy
+
+A complete turn resembles an option:
+
+- initiation: current conversation state;
+- intra-option policy: token generation;
+- termination: end-of-turn token;
+- high-level action: response type or tool choice.
+
+The analogy is useful, but a standard option assumes Markov state and a defined termination process. Long text histories may require compression or recurrence.
+
+### Credit assignment across turns
+
+Suppose reward is observed only after ten tool calls. Which earlier action deserves credit?
+
+Possible approaches include:
+
+- Monte Carlo return for every turn;
+- learned turn-level value functions;
+- process or subgoal rewards;
+- hindsight labels from successful trajectories;
+- counterfactual ablations of individual tool calls;
+- hierarchical credit between plan and execution;
+- trajectory preference comparisons.
+
+Dense step rewards can improve learning but may encourage superficial compliance with the step checker.
+
+### Tool-use rewards
+
+A task reward may combine
+
+$$
+R
+=
+R_{\mathrm{success}}
+-
+\lambda_cC_{\mathrm{tool}}
+-
+\lambda_tC_{\mathrm{latency}}
+-
+\lambda_eC_{\mathrm{error}}.
+$$
+
+Costs prevent unlimited tool calls, but poor weighting can make the agent avoid tools even when they are necessary or call cheap irrelevant tools repeatedly.
+
+### Logged interaction data and off-policy learning
+
+Agent logs may come from multiple historical policies and changing tool APIs. A target policy can choose actions absent from the logs.
+
+Important metadata include:
+
+- behavior-policy version;
+- tool schema version;
+- prompts and system instructions;
+- execution environment;
+- terminal criterion;
+- reward and judge version.
+
+Without this metadata, off-policy ratios or causal interpretations may be invalid.
+
+### Agent evaluation
+
+Evaluate more than final success:
+
+- task completion;
+- number and cost of tool calls;
+- recovery after tool failure;
+- invalid-call rate;
+- sensitivity to tool-schema changes;
+- robustness to misleading observations;
+- human intervention rate;
+- worst-case side effects;
+- success under matched compute budgets.
+
+A high success rate obtained through excessive hidden retries is not comparable to a low-cost one-shot system.
 
 ---
 
-## 28. Scaling Laws and Advanced Methods
+## 28. Scaling, Self-Play, and Advanced Preference Objectives
 
-### Scaling Laws for RL in LLMs
+### Post-training compute accounting
 
-Post-training compute is often smaller than pretraining compute, but there is no stable universal 1–10% ratio: accounting differs across organizations, and generation, reward inference, rejected rollouts, and evaluation may dominate.
+Post-training cost includes more than optimizer FLOPs:
 
-As RL scales, the binding constraint shifts:
-1. **Small budget**: optimization-limited (not enough updates)
-2. **Medium budget**: RM-limited (reward model accuracy caps progress)
-3. **Large budget**: overoptimization-limited (Goodhart's law)
+- rollout generation;
+- rejected samples;
+- reward or verifier inference;
+- reference-policy inference;
+- value inference;
+- human or AI labeling;
+- search at training time;
+- evaluation.
 
-In the InstructGPT study, a 1.3B PPO-ptx model was preferred to the much larger original GPT-3 baseline under that study's human evaluation. State the exact models and evaluation rather than turning this result into a universal compute multiplier.
+No universal percentage of pretraining compute characterizes all post-training pipelines.
 
-### RLHF vs SFT: When RL Wins
+### SFT and RL optimize different objects
 
-Maximum-likelihood SFT can be interpreted as minimizing forward KL from the demonstration distribution to the model on the training contexts:
+SFT minimizes forward KL from a demonstration distribution $p_{\mathrm{data}}$ to the policy on observed contexts:
 
-$$\pi_{\text{SFT}}=\arg\min_\pi D_{KL}(\pi_{data}\|\pi).$$
+$$
+\pi_{\mathrm{SFT}}
+\approx
+\arg\min_\pi
+D_{\mathrm{KL}}(p_{\mathrm{data}}\|\pi).
+$$
 
-RLHF optimizes reward (mode-seeking): $\pi_{\text{RL}} = \arg\max_\pi \mathbb{E}_\pi[R] - \beta D_{\text{KL}}(\pi \| \pi_{\text{ref}})$
+KL-regularized RL maximizes expected reward under the policy:
 
-| Regime | SFT wins | RL wins |
-|--------|----------|---------|
-| Data | Strong demonstrations cover desired behavior | A reliable reward/verifier can score useful novel samples |
-| Task | Density estimation closely matches the goal | Search and credit assignment add value beyond imitation |
-| Main risk | Compounding imitation error and limited coverage | Reward error, verifier exploitation, and unstable optimization |
+$$
+\pi_{\mathrm{RL}}
+=
+\arg\max_\pi
+\mathbb E_\pi[R]
+-
+\beta D_{\mathrm{KL}}(\pi\|\pi_{\mathrm{ref}}).
+$$
 
-How capability and safety tradeoffs change with model scale is an empirical question. Do not assume that an “alignment tax” monotonically shrinks without a matched scaling study.
+SFT models the distribution of selected demonstrations. RL can concentrate probability on high-reward outputs, including outputs not present in demonstrations if exploration and reward permit.
 
-### SPIN: Self-Play Fine-Tuning (Chen et al., 2024)
+RL is attractive when:
 
-Two-player game: current model vs previous iteration:
+- a reliable reward or verifier can score novel outputs;
+- search and credit assignment matter;
+- demonstrations are difficult to produce but outcomes are checkable.
 
-$$\mathcal{L}_{\text{SPIN}}(\theta) = \mathbb{E}\left[\log(1 + e^{-\lambda(y_{\text{real}}, x; \theta)}) + \log(1 + e^{\lambda(y_{\text{fake}}, x; \theta)})\right]$$
+SFT is attractive when:
 
-where $\lambda(y, x; \theta) = \log \frac{\pi_\theta(y|x)}{\pi_{t-1}(y|x)}$.
+- high-quality demonstrations already cover desired behavior;
+- reward feedback is unreliable;
+- stable and efficient training is the priority.
 
-**Fixed point**: $\pi^* = p_{\text{data}}$ — converges when the model can't distinguish its outputs from human data. Analogous to a GAN with the policy as both generator and discriminator.
+### Hybrid rejection-sampling improvement
 
-### Nash Learning from Human Feedback (Munos et al., 2024)
+Generate $K$ samples and select one:
 
-Replaces pointwise reward with a preference game:
+$$
+y^*(x)
+=
+\arg\max_{k\leq K}R(x,y_k),
+\qquad
+y_k\sim\pi_t(\cdot\mid x).
+$$
 
-$$u(\pi_1, \pi_2) = \mathbb{E}_{x}\left[\mathbb{E}_{\substack{y_1 \sim \pi_1 \\ y_2 \sim \pi_2}}\left[P(y_1 \succ y_2 | x) - \frac{1}{2}\right]\right]$$
+Fine-tune on $(x,y^*)$. Repeating this with fresh samples creates iterative policy improvement without a policy-gradient update.
 
-Nash policy: $u(\pi^*_{\text{Nash}}, \pi) \geq 0 \quad \forall \pi$
+### Self-play fine-tuning
 
-Nash-MD update:
+A current model can be trained to distinguish human or preferred outputs from outputs generated by an earlier model. A log-ratio score is
 
-$$\pi_{t+1}(y|x) \propto \pi_t(y|x) \exp\left(\eta \cdot \mathbb{E}_{y' \sim \pi_t}\left[P(y \succ y'|x) - \frac{1}{2}\right]\right)$$
+$$
+\lambda_\theta(x,y)
+=
+\log\frac{\pi_\theta(y\mid x)}{\pi_{t-1}(y\mid x)}.
+$$
 
-**What the game formulation addresses:** it works directly with pairwise preferences and can represent non-transitivity that a single scalar reward cannot. It introduces its own sampling, equilibrium-computation, and preference-model errors and is not uniformly superior to scalar-reward RLHF.
+A logistic objective can push real or preferred data upward and previous-model outputs downward.
 
-### KL Divergence Management
+At an idealized fixed point, the model distribution matches the target data distribution closely enough that the discriminator-like distinction disappears. In practice, finite data and imperfect optimization matter.
 
-The KL decomposes over tokens:
+### Pairwise preference games
 
-$$D_{\text{KL}}(\pi_\theta(\cdot|x) \| \pi_{\text{ref}}(\cdot|x)) = \mathbb{E}_{y \sim \pi_\theta}\left[\sum_{t=1}^{|y|} \log \frac{\pi_\theta(y_t | x, y_{<t})}{\pi_{\text{ref}}(y_t | x, y_{<t})}\right]$$
+A scalar reward assumes preferences can be represented by one utility function. Human preferences may be non-transitive or context-dependent.
 
-**Alternative divergences explored:**
-- Jensen-Shannon: $D_{\text{JS}} = \frac{1}{2}D_{\text{KL}}(\pi\|m) + \frac{1}{2}D_{\text{KL}}(\pi_{\text{ref}}\|m)$
-- Chi-squared: stronger penalty on large deviations
-- Renyi ($\alpha$-divergence): interpolates between behaviors
+Define a game payoff
 
-### DAPO: A systems-and-objective recipe (Yu et al., 2025)
+$$
+u(\pi_1,\pi_2)
+=
+\mathbb E_x
+\mathbb E_{
+ y_1\sim\pi_1,
+ y_2\sim\pi_2
+}
+\left[
+P(y_1\succ y_2\mid x)-\frac12
+\right].
+$$
 
-Key findings for reasoning RL:
+A Nash policy satisfies, in a zero-sum formulation,
 
-1. **Clip-Higher:** retain clipping but decouple the lower and upper ranges, using a larger $\varepsilon_{high}$ to leave more room for low-probability positive-advantage tokens:
+$$
+u(\pi^*,\pi)\geq0
+\qquad\text{for all }\pi.
+$$
 
-$$L=\min\left(\rho A,\operatorname{clip}(\rho,1-\varepsilon_{low},1+\varepsilon_{high})A\right),\qquad \varepsilon_{high}>\varepsilon_{low}.$$
+This formulation can represent cyclic preferences that a single scalar reward cannot. It introduces equilibrium estimation, opponent sampling, and preference-model error.
 
-2. **Dynamic sampling:** resample/filter all-correct and all-incorrect groups so a batch contains a controlled number of nonzero relative-advantage groups. This improves useful-gradient density but changes the prompt distribution and costs extra generation.
+### Test-time compute as a policy decision
 
-3. **Token-level loss reduction:** average over all valid tokens in the batch instead of giving every sequence equal total weight. Relative to sequence-level averaging, long responses receive more aggregate weight, so length dynamics must be monitored.
+A reasoning system can decide whether to:
 
-4. **Overlong handling:** first mask unreliable truncated samples, then use a soft piecewise penalty near the maximum length rather than the unrelated cosine rule below.
+- answer immediately;
+- sample another candidate;
+- verify;
+- backtrack;
+- call a tool;
+- stop.
 
-### Online vs Offline RL for LLMs
+This can be modeled as metareasoning with computation cost. If internal action $c_t$ costs $\kappa(c_t)$, optimize
 
-| Property | Online (PPO) | Offline (DPO) | Hybrid |
-|----------|-------------|---------------|--------|
-| Distribution mismatch | Data become stale during updates and prompts may shift | Response data can be far from the current policy | Depends on refresh schedule |
-| Compute | High (generation) | Low (fixed data) | Medium |
-| Exploration | Natural | Limited to data | Periodic |
-| Potential | Can discover new responses if the reward is reliable | Strong when fixed data cover desired behavior | Can combine fresh data with simpler updates |
-| Stability | Sensitive to estimators and systems | Simpler loop but still vulnerable to overfitting | Inherits both design choices |
+$$
+\mathbb E
+\left[
+R_{\mathrm{task}}
+-
+\sum_t\kappa(c_t)
+\right].
+$$
 
-**Hybrid approach** (Rejection Sampling Fine-Tuning):
+The challenge is learning the value of additional computation before spending it.
 
-$$\mathcal{D}_{\text{RFT}} = \{(x, y^*) : y^* = \arg\max_{y \in \{y_1,...,y_K\}} R(x,y),\; y_k \sim \pi_t(\cdot|x)\}$$
+### Scaling bottlenecks
 
-Then SFT on $\mathcal{D}_{\text{RFT}}$. A single update is fixed-data self-training; repeatedly regenerating from $\pi_t$ makes the overall procedure iterative/on-policy data collection, not purely offline RL.
+As optimization increases, the limiting factor may shift:
 
----
+1. insufficient policy updates;
+2. verifier or reward-model accuracy;
+3. data coverage and exploration;
+4. reward overoptimization;
+5. rollout and evaluation cost;
+6. long-context credit assignment.
 
-## 29. Reward Shaping for LLM Training
-
-### Composite Reward Design
-
-$$R_{\text{total}}(x, o) = \underbrace{R_{\text{correct}}(x, o)}_{\text{primary}} + \underbrace{\lambda_1 R_{\text{format}}(o) + \lambda_2 R_{\text{length}}(o) + \lambda_3 R_{\text{rep}}(o)}_{\text{auxiliary}}$$
-
-**Correctness**: binary or partial credit.
-
-**Format**: small reward for structured output (e.g., `<think>...</think><answer>...</answer>`).
-
-**Length shaping:** there is no generally correct length penalty. If truncation makes the correctness label unreliable, one transparent option is DAPO's soft overlong punishment:
-
-$$R_{length}(o)=\begin{cases}0,&|o|\le L_{max}-L_{cache},\\
-\dfrac{L_{max}-L_{cache}-|o|}{L_{cache}},&L_{max}-L_{cache}<|o|\le L_{max},\\
--1,&|o|>L_{max}.
-\end{cases}$$
-
-This is an implementation-specific heuristic and can create its own incentive to stop early.
-
-**Length-conditional normalization** (prevents length-reward correlation):
-
-$$\hat{A}_i = \frac{r_i - \text{mean}(r_j : |o_j| \in \text{same bucket})}{\text{std}(r_j : |o_j| \in \text{same bucket})}$$
-
-**Repetition penalty**: $R_{\text{rep}}(o) = -\gamma \cdot \text{max\_ngram\_repeat\_ratio}(o)$
-
----
-
-## Summary: Key Equations
-
-| Method | Core Equation |
-|--------|--------------|
-| RLHF objective | $\max_\theta \mathbb{E}_\pi[r_\phi(x,y)] - \beta D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ |
-| Optimal policy | $\pi^*(y|x) = \frac{1}{Z}\pi_{\text{ref}}(y|x)\exp(r(x,y)/\beta)$ |
-| RM loss (Bradley-Terry) | $-\log\sigma(r_\phi(x,y_w) - r_\phi(x,y_l))$ |
-| DPO loss | $-\log\sigma(\beta\log\frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta\log\frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)})$ |
-| GRPO advantage | $\hat{A}_i = (r_i - \bar{r}) / \sigma_r$ |
-| One PRM aggregation | $\min_{k=1}^n p_\phi(\text{correct} \mid x, s_{1:k})$ |
-| One empirical RL overoptimization fit | $R^*_{gold}(d) = \alpha\sqrt{d} - \beta d$ in the cited synthetic setup |
-| Nash RLHF | $\pi^* = \arg\max_\pi \min_\mu [u(\pi,\mu) - \tau D_{\text{KL}}(\pi\|\pi_{\text{ref}})]$ |
-| STaR/ReST-EM | $\theta_{k+1} = \arg\max_\theta \sum_{s: R(x,s)=1} \log\pi_\theta(s|x)$ |
-
----
-
-## Key References
-
-### Foundational RLHF
-- [Ouyang et al. (2022), InstructGPT](https://arxiv.org/abs/2203.02155)
-- [Stiennon et al. (2020), Learning to Summarize](https://arxiv.org/abs/2009.01325)
-- [Bai et al. (2022), Helpful and Harmless Assistant](https://arxiv.org/abs/2204.05862)
-- [Ziegler et al. (2019), Fine-Tuning Language Models from Human Preferences](https://arxiv.org/abs/1909.08593)
-
-### Preference Optimization
-- [Rafailov et al. (2023), DPO](https://arxiv.org/abs/2305.18290)
-- [Ethayarajh et al. (2024), KTO](https://arxiv.org/abs/2402.01306)
-- [Meng et al. (2024), SimPO](https://arxiv.org/abs/2405.14734)
-- [Hong et al. (2024), ORPO](https://arxiv.org/abs/2403.07691)
-
-### Reasoning RL
-- [DeepSeek-AI (2025; revised 2026), DeepSeek-R1](https://arxiv.org/abs/2501.12948)
-- [DeepSeek-AI (2024), DeepSeekMath / GRPO](https://arxiv.org/abs/2402.03300)
-- [Lightman et al. (2023), Let's Verify Step by Step](https://arxiv.org/abs/2305.20050)
-- [Wang et al. (2024), Math-Shepherd](https://arxiv.org/abs/2312.08935)
-- [Zelikman et al. (2022), STaR](https://arxiv.org/abs/2203.14465)
-- [Singh et al. (2024), ReST-EM](https://arxiv.org/abs/2312.06585)
-- [Yu et al. (2025), DAPO](https://arxiv.org/abs/2503.14476)
-
-### Search & Planning
-- [Hao et al. (2023), RAP](https://arxiv.org/abs/2305.14992)
-- [Yao et al. (2023), Tree of Thoughts](https://arxiv.org/abs/2305.10601)
-- [Qi et al. (2024), rStar](https://arxiv.org/abs/2408.06195)
-
-### Code RL
-- [Le et al. (2022), CodeRL](https://arxiv.org/abs/2207.01780)
-- [Liu et al. (2023), RLTF](https://arxiv.org/abs/2307.04349)
-- [Gehring et al. (2024), RLEF](https://arxiv.org/abs/2410.02089)
-
-### Scaling & Overoptimization
-- [Gao et al. (2022), Reward Model Overoptimization](https://arxiv.org/abs/2210.10760)
-- [Eisenstein et al. (2023), Reward-Model Ensembles](https://arxiv.org/abs/2312.09244)
-
-### Advanced Methods
-- [Chen et al. (2024), SPIN](https://arxiv.org/abs/2401.01335)
-- [Munos et al. (2024), Nash Learning from Human Feedback](https://arxiv.org/abs/2312.00886)
-- [Putta et al. (2024), Agent Q](https://arxiv.org/abs/2408.07199)
-- [Zhou et al. (2024), ArCHer](https://arxiv.org/abs/2402.19446)
-- [Cui et al. (2025), PRIME](https://arxiv.org/abs/2502.01456)
+This is a conceptual progression, not a universal scaling law.
 
 ---
 
-## Bridge to the 2026 research snapshot
+## 29. Reward Shaping for Language-Model Training
 
-1. **Credit assignment in long chains**: propagating sparse rewards through 10,000+ token reasoning traces
-2. **Scaling test-time compute**: formalizing when to train larger vs. let smaller models "think longer"
-3. **Exploration in reasoning**: moving beyond local optima to discover new reasoning strategies
-4. **Verification of unverifiable domains**: extending RLVR beyond math/code to open-ended reasoning
-5. **Multi-turn credit assignment**: which turn in a 10-turn agent interaction mattered?
-6. **Safety-reasoning tension**: reasoning RL (longer chains) vs. safety training (RLHF) can conflict
-7. **Efficiency**: generating $G=64$ completions per prompt for GRPO is expensive
-8. **Reward model collapse**: PRMs trained on model-generated data may not generalize as policy improves
+### Composite rewards
+
+A training reward may be
+
+$$
+R_{\mathrm{total}}(x,o)
+=
+R_{\mathrm{task}}(x,o)
++
+\lambda_fR_{\mathrm{format}}(o)
++
+\lambda_lR_{\mathrm{length}}(o)
++
+\lambda_rR_{\mathrm{repetition}}(o)
++
+\lambda_sR_{\mathrm{safety}}(x,o).
+$$
+
+Every component creates an incentive. Small auxiliary terms can dominate when the primary reward is sparse.
+
+### Correctness reward
+
+Possible forms include:
+
+- binary exact match;
+- partial test pass;
+- symbolic equivalence;
+- proof-checker acceptance;
+- human or model score.
+
+The reward should distinguish invalid extraction from an actually wrong answer.
+
+### Format reward
+
+A format reward can enforce parseable structure. It should be much smaller than task success unless format is itself the task.
+
+Otherwise the policy may produce perfectly formatted nonsense.
+
+### Length incentives
+
+Longer outputs can:
+
+- provide more opportunities to reason;
+- accumulate more token-level KL;
+- receive different loss weighting;
+- hit truncation;
+- exploit verbosity preferences.
+
+There is no universally correct length reward.
+
+A soft overlength penalty near limit $L_{\max}$ can be
+
+$$
+R_{\mathrm{length}}(o)
+=
+\begin{cases}
+0,
+&|o|\leq L_{\max}-L_{\mathrm{cache}},\\
+\dfrac{L_{\max}-L_{\mathrm{cache}}-|o|}{L_{\mathrm{cache}}},
+&L_{\max}-L_{\mathrm{cache}}<|o|\leq L_{\max},\\
+-1,
+&|o|>L_{\max}.
+\end{cases}
+$$
+
+This is a heuristic. It can create premature stopping.
+
+### Truncation-aware handling
+
+If a response is cut off before the answer, the verifier result may be unreliable. Options include:
+
+- mask truncated samples from correctness learning;
+- assign a separate truncation label;
+- penalize only approaching the limit;
+- increase the limit for difficult prompts;
+- use a learned stopping policy.
+
+Treating every truncated response as an ordinary wrong answer confounds reasoning quality with infrastructure limits.
+
+### Repetition penalty
+
+A heuristic penalty might be
+
+$$
+R_{\mathrm{rep}}(o)
+=
+-\eta
+\operatorname{RepeatRatio}_n(o),
+$$
+
+where the statistic measures repeated $n$-grams.
+
+Legitimate mathematical notation, code, or quotations can contain repetition. The penalty needs domain-specific validation.
+
+### Length-conditional normalization
+
+If reward strongly correlates with length, normalize within length buckets:
+
+$$
+\widehat A_i
+=
+\frac{
+ r_i-\operatorname{mean}(r_j:|o_j|\in B_i)
+}{
+\operatorname{std}(r_j:|o_j|\in B_i)+\varepsilon
+}.
+$$
+
+This removes some length correlation but changes the estimand: a response is compared with responses of similar length rather than the full group.
+
+### Multi-objective reporting
+
+Do not report only the scalar training reward. Report each component separately:
+
+- correctness;
+- format validity;
+- length distribution;
+- repetition;
+- safety or policy compliance;
+- human preference;
+- KL to reference;
+- compute cost.
+
+A composite reward can improve while the primary task degrades.
+
+### Reward-design audit
+
+Before training, ask:
+
+1. Can a response receive high reward without solving the task?
+2. Can the model manipulate answer extraction?
+3. Can it exploit visible tests or judge style?
+4. Does verbosity increase score independently of quality?
+5. Are format and correctness rewards on comparable scales?
+6. What happens at truncation?
+7. Is the reward valid on newer-policy outputs?
+8. Which evaluation is deliberately held out from optimization?
 
 ---
 
-These themes are expanded, with source-status labels and project kill criteria, in Part XI. This chapter's evidence snapshot is 2026-07-12; future updates should revise the date and primary references rather than silently replacing claims.
+## A unified view of LLM post-training
 
-## Knowledge check and exercises
+### Policy-improvement operators
 
-1. Derive the KL-regularized optimal policy and state the support/normalization assumptions required for $Z(x)$ to be finite.
-2. Explain two ways a programmatic verifier can be exploited without the final answer being semantically correct.
-3. Compare sequence-level and token-level loss reduction for one short and one long GRPO response.
-4. **Implementation:** construct a toy grouped-reward estimator with all-equal groups, length imbalance, and a noisy verifier; report how filtering and normalization change the estimator.
+Many methods can be understood as alternate approximations to policy improvement.
 
-**Reading exercise:** for one benchmark claim in this chapter, record the exact model checkpoint, pass@$k$, sampling temperature, token budget, tool access, and evaluation date. If any field is unavailable, label the comparison incomplete.
+| Method | Proposal source | Evaluator | Update |
+|---|---|---|---|
+| PPO-RLHF | current policy | learned reward | policy gradient |
+| DPO | fixed preference pairs | pairwise labels | logistic policy loss |
+| RLVR/GRPO | grouped current-policy samples | verifier | group-relative policy gradient |
+| rejection sampling | current policy samples | reward/verifier | SFT on selected outputs |
+| STaR/ReST | current model traces | answer check | iterative SFT |
+| search distillation | tree or best-of-$N$ search | value/verifier | imitate successful branches |
+| self-play preference | current versus previous model | data or preference game | contrastive update |
 
-*Next: Part IX — Statistical Corner Cases in RL (finite-sample effects, bootstrapping, off-policy pathologies, and policy-gradient failure modes)*
+### Three questions for every method
+
+1. **Coverage:** Can the proposal mechanism generate better behavior?
+2. **Evaluation:** Can the reward, verifier, or judge recognize it reliably?
+3. **Optimization:** Does the update increase its probability without destroying other capabilities?
+
+A failure in any one of the three prevents robust improvement.
+
+### Statistical feedback loop
+
+```mermaid
+flowchart LR
+    P[Policy] --> G[Generate responses or trajectories]
+    G --> E[Reward / verifier / preference judge]
+    E --> U[Policy update or data selection]
+    U --> P
+    P -->|distribution shift| E
+```
+
+The policy changes the examples seen by the evaluator. The evaluator changes the policy. Static held-out accuracy does not fully characterize this feedback loop.
+
+---
+
+## Common misconceptions
+
+### “RLHF is one algorithm”
+
+It is a family of pipelines combining demonstration data, preference collection, reward or judge models, policy optimization, filtering, and evaluation.
+
+### “A deterministic verifier is ground truth”
+
+Only relative to its parser, tests, and formal specification.
+
+### “DPO eliminates reward modeling”
+
+It eliminates an explicit scalar reward model during the policy update. Preference labels still embody an evaluator.
+
+### “GRPO is PPO without a critic and therefore has no baseline error”
+
+It replaces critic error with finite group-sampling error, reward noise, and degenerate-group problems.
+
+### “A correct final answer proves the reasoning is correct”
+
+No. It may be a lucky guess, an exploited parser, or a correct result reached through invalid steps.
+
+### “Process supervision is always denser and therefore better”
+
+Denser incorrect feedback can be more harmful than sparse reliable feedback.
+
+### “More test-time samples always improve quality”
+
+Only if proposal diversity and selector accuracy are sufficient. More samples can search evaluator errors.
+
+### “Self-improvement needs no external signal”
+
+Filtering requires an answer key, verifier, judge, reward, or human preference.
+
+### “Longer reasoning means better reasoning”
+
+Length is a resource and a possible proxy, not a correctness guarantee.
+
+---
+
+## Key equations
+
+| Concept | Equation |
+|---|---|
+| SFT | $-\sum_t\log\pi_\theta(y_t\mid x,y_{<t})$ |
+| Bradley-Terry | $P(y_w\succ y_l\mid x)=\sigma(r_w-r_l)$ |
+| RM loss | $-\log\sigma(r_w-r_l)$ |
+| KL-regularized objective | $\mathbb E_\pi[r]-\beta D_{\mathrm{KL}}(\pi\|\pi_{\mathrm{ref}})$ |
+| Optimal policy | $\pi^*\propto\pi_{\mathrm{ref}}\exp(r/\beta)$ |
+| DPO margin | $\beta\log\frac{\pi_\theta(y_w)}{\pi_{\mathrm{ref}}(y_w)}-\beta\log\frac{\pi_\theta(y_l)}{\pi_{\mathrm{ref}}(y_l)}$ |
+| Group advantage | $(r_i-\overline r)/(s_r+\varepsilon)$ |
+| PRM rollout value | $M^{-1}\sum_m\mathbf1\{\text{completion }m\text{ succeeds}\}$ |
+| Potential shaping | $F(s,s')=\gamma\Phi(s')-\Phi(s)$ |
+| Best-of-$N$ coverage | $1-(1-p)^N$ |
+| Turn policy | $\pi(a_t\mid s_t)=\prod_l\pi(y_l^{(t)}\mid s_t,y_{<l}^{(t)})$ |
+
+---
+
+## Knowledge check
+
+1. Derive the sequence-level KL decomposition into token log ratios.
+2. Derive the KL-regularized optimal policy and state the support assumptions.
+3. Why does the prompt-dependent normalizer cancel in DPO?
+4. Explain how sequence length enters DPO through log probability.
+5. What learning signal remains in a GRPO group when all rewards are equal?
+6. Compare token-level and sequence-level loss reduction for one 20-token and one 200-token response.
+7. Distinguish an ORM, an outcome verifier, and a PRM.
+8. Why is rollout-based process scoring policy-dependent?
+9. Decompose best-of-$N$ failure into proposal failure and selector failure.
+10. Give two ways a unit-test verifier can be exploited.
+11. Explain why repeated rejection-sampling SFT is an iterative policy-improvement process rather than purely static supervised learning.
+12. Identify the state, action, transition, and reward in a multi-turn tool-use agent.
+
+## Exercises
+
+### 1. Toy reward-model experiment
+
+Create synthetic responses with known latent utility and a biased feature such as length. Generate noisy pairwise preferences, train a Bradley-Terry reward model, and measure:
+
+- pairwise accuracy;
+- reward calibration;
+- selected-response true utility as optimization pressure increases;
+- whether the policy exploits the biased feature.
+
+### 2. DPO derivation and implementation
+
+Implement DPO on a toy categorical response space. Verify numerically that the learned policy approaches the analytic KL-regularized optimum when preference labels are generated exactly from the assumed reward model.
+
+### 3. Group-relative estimator stress test
+
+Construct groups containing:
+
+- all-correct rewards;
+- all-incorrect rewards;
+- one positive outlier;
+- noisy continuous rewards;
+- responses with large length imbalance.
+
+Compare centered, standardized, and unnormalized group advantages. Report gradient contribution by response and token.
+
+### 4. Verifier exploitation lab
+
+Build a deliberately incomplete code or arithmetic verifier. Optimize a simple policy or search procedure against it. Document examples where verifier score rises while semantic correctness falls. Add hidden tests and measure which exploits remain.
+
+### 5. Process-versus-outcome search
+
+On a small reasoning benchmark:
+
+1. generate multiple partial and complete solutions;
+2. score with a final-answer verifier and a step model;
+3. compare best-of-$N$, beam search, and a small tree search;
+4. separate proposal coverage from selection accuracy.
+
+### 6. Multi-turn credit assignment
+
+Create a tool-use environment with delayed terminal reward. Compare:
+
+- trajectory-level REINFORCE;
+- turn-level critic;
+- verifier-backed subgoal rewards;
+- imitation of successful traces.
+
+Audit whether dense rewards change the optimal behavior.
+
+### 7. Reward-component ablation
+
+Train with correctness, format, length, and repetition terms. Remove one component at a time and report every reward dimension, KL, response length, and held-out human or oracle quality.
+
+## Primary readings
+
+### RLHF and preference optimization
+
+- Ziegler et al. (2019), **Fine-Tuning Language Models from Human Preferences**.
+- Stiennon et al. (2020), **Learning to Summarize from Human Feedback**.
+- Ouyang et al. (2022), **Training Language Models to Follow Instructions with Human Feedback**.
+- Bai et al. (2022), **Training a Helpful and Harmless Assistant with Reinforcement Learning from Human Feedback**.
+- Rafailov et al. (2023), **Direct Preference Optimization**.
+- Ethayarajh et al. (2024), **KTO**.
+- Meng et al. (2024), **SimPO**.
+- Hong et al. (2024), **ORPO**.
+
+### Reasoning, verification, and process supervision
+
+- Lightman et al. (2023), **Let's Verify Step by Step**.
+- Zelikman et al. (2022), **STaR**.
+- Singh et al. (2024), **ReST-EM**.
+- Wang et al. (2024), **Math-Shepherd**.
+- DeepSeek-AI (2024), **DeepSeekMath**, for GRPO.
+- DeepSeek-AI (2025), **DeepSeek-R1** technical report.
+- Yu et al. (2025), **DAPO**.
+
+### Search and agents
+
+- Yao et al. (2023), **Tree of Thoughts**.
+- Hao et al. (2023), **Reasoning with Language Model Is Planning with World Model**.
+- Yao et al. (2023), **ReAct**.
+- Le et al. (2022), **CodeRL**.
+- Liu et al. (2023), **RLTF**.
+
+### Overoptimization and preference games
+
+- Gao et al. (2022), **Scaling Laws for Reward Model Overoptimization**.
+- Eisenstein et al. (2023), **Reward Model Ensembles Mitigate but Do Not Eliminate Reward Hacking**.
+- Munos et al. (2024), **Nash Learning from Human Feedback**.
+
+---
+
+*Next: Part IX — Statistical Corner Cases in Reinforcement Learning.*
